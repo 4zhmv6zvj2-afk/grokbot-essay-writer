@@ -113,33 +113,26 @@ def test_a_name_only_markdown_is_not_a_critical_note(workspace):
 
 
 def test_a_stripped_name_reports_the_gap_and_a_can_do_phrase_stays(workspace):
-    """Narrative cites that were the subject leave a gap. A can-do attitude stays readable."""
+    """strip_token stops editing text and returns drafts untouched."""
     del workspace
-    earlier = strip_token("Earlier work by Ada (2020) found the same pattern.", "ada, 2020")
-    counted = strip_token("The count from Ada (2020) stays in the table.", "ada, 2020")
-    joint = strip_token("Ada (2020) and Jones (2021) argue for the same limit.", "ada, 2020")
-    for report, leftover in (
-        (earlier, "Earlier work by found"),
-        (counted, "The count from stays"),
-        (joint, "and Jones (2021) argue"),
-    ):
-        assert leftover in report.text
-        assert report.removed
-        assert any("2020" in span for span in report.removed)
-        assert report.subject_gap is True
-        assert first_draft_unreadable(report) is not None
-    kept = strip_token("A can-do attitude (Ada, 2020) keeps the work moving.", "ada, 2020")
-    assert "can-do attitude" in kept.text
-    assert kept.removed
-    assert kept.subject_gap is False
-    assert first_draft_unreadable(kept) is None
+    samples = (
+        ("Earlier work by Ada (2020) found the same pattern.", "ada, 2020"),
+        ("The count from Ada (2020) stays in the table.", "ada, 2020"),
+        ("Ada (2020) and Jones (2021) argue for the same limit.", "ada, 2020"),
+        ("A can-do attitude (Ada, 2020) keeps the work moving.", "ada, 2020"),
+    )
+    for raw, token in samples:
+        kept = strip_token(raw, token)
+        assert kept == raw
+        assert first_draft_unreadable(kept) is None
     assert first_draft_unreadable("A can-do attitude keeps the work moving.") is None
 
 
 def test_stage_5_refuses_a_draft_that_loses_its_subject(workspace):
-    """Stage 5 strips a narrative cite that was the subject and does not store the draft."""
+    """Stage 5 leaves author-year drafts unedited, refuses author-year text, and refuses unreadable fragments."""
     from test_citation_list import _plant, _source, _walk, _word_path
 
+    from essay_writer.cite_fit import apply_body_cites, carry_subject_gap
     from essay_writer.stage_note import _note_look
     from essay_writer.stage_run import essay_stage
 
@@ -162,8 +155,21 @@ def test_stage_5_refuses_a_draft_that_loses_its_subject(workspace):
     assert first_draft_unreadable(draft) is None
     held = essay_stage(seq, "5", "draft", draft)
     assert held["ok"] is False, held
+    assert held["refused"] == "author-year"
     assert held["stored"] is False
-    assert held["reason"] == UNREADABLE_DRAFT
+    assert _note_look(seq, "5") in (None, "")
+    assert not _word_path(seq).is_file()
+
+    fitted = apply_body_cites(seq, "5", draft)
+    assert fitted["text"] == draft
+    assert fitted["subject_gap"] is False
+    assert first_draft_unreadable(carry_subject_gap(fitted["text"], True))["reason"] == UNREADABLE_DRAFT
+
+    unreadable_marker = "compares the same pattern [@S1]."
+    blocked = essay_stage(seq, "5", "draft", unreadable_marker)
+    assert blocked["ok"] is False, blocked
+    assert blocked["stored"] is False
+    assert blocked["reason"] == UNREADABLE_DRAFT
     assert _note_look(seq, "5") in (None, "")
     assert not _word_path(seq).is_file()
     assert workspace is not None

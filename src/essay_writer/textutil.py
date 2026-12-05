@@ -75,6 +75,17 @@ _CITATIONS_EXCLUDE = re.compile(
 )
 
 
+def citations_excluded_from_text(text: str) -> bool | None:
+    """Whether text states that in-text citations are excluded (True) or counted (False)."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    if _CITATIONS_COUNT.search(text):
+        return False
+    if _CITATIONS_EXCLUDE.search(text):
+        return True
+    return None
+
+
 def _count_token(token: str) -> int:
     return int(token.replace(",", ""))
 
@@ -271,10 +282,9 @@ def word_band_from_brief_text(text: str) -> dict[str, Any]:
     )
     if not rules:
         return rules
-    if _CITATIONS_COUNT.search(text):
-        rules["exclude_in_text_citations"] = False
-    elif _CITATIONS_EXCLUDE.search(text):
-        rules["exclude_in_text_citations"] = True
+    exclude = citations_excluded_from_text(text)
+    if exclude is not None:
+        rules["exclude_in_text_citations"] = exclude
     return rules
 
 
@@ -365,13 +375,23 @@ def word_rules_for(essay_id: str, pack: dict[str, Any]) -> dict[str, Any]:
 
     When neither document states a band, studied defaults and the pack still apply.
     """
+    from essay_writer.assignment_gate import assignment_requirements, study_defaults_allowed
     from essay_writer.specialists.writer import document_word_band
 
+    req_exclude = assignment_requirements(essay_id).get("exclude_in_text_citations")
     stated = document_word_band(essay_id)
     if stated:
-        return dict(stated)
-    from essay_writer.assignment_gate import study_defaults_allowed
-
+        rules = dict(stated)
+        if isinstance(req_exclude, bool):
+            rules["exclude_in_text_citations"] = req_exclude
+        override = pack.get("word_rules")
+        if (
+            "exclude_in_text_citations" not in rules
+            and isinstance(override, dict)
+            and "exclude_in_text_citations" in override
+        ):
+            rules["exclude_in_text_citations"] = bool(override["exclude_in_text_citations"])
+        return rules
     module = module_code(essay_id)
     base: dict[str, Any] = {}
     if study_defaults_allowed(essay_id) and (
@@ -381,6 +401,8 @@ def word_rules_for(essay_id: str, pack: dict[str, Any]) -> dict[str, Any]:
     override = pack.get("word_rules")
     if isinstance(override, dict):
         base.update(override)
+    if isinstance(req_exclude, bool):
+        base["exclude_in_text_citations"] = req_exclude
     return base
 
 
@@ -1459,6 +1481,10 @@ def without_narrative_citations(text: str) -> str:
 
 def _strip_counted_citations(text: str) -> str:
     """Drop citation spans so a narrative cite and a parenthetical cite count alike."""
+    from essay_writer.writer_markers import has_markers, mask_markers
+
+    if has_markers(text):
+        return mask_markers(text)
     return PAREN.sub(" ", without_narrative_citations(text))
 
 
