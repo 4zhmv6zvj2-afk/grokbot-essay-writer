@@ -822,7 +822,11 @@ def _place_word(
     if parent_number is None:
         folder = sequence_dir(module, child)
         if folder.exists():
-            return refuse("version", f"{child_id} already exists. Preview again.")
+            return refuse(
+                "version",
+                f"{child_id} already exists. Preview again.",
+                next="Ask me to preview filing this Word draft again, then save.",
+            )
         dest = folder / "output" / f"{child_id}.docx"
         try:
             dest.parent.mkdir(parents=True)
@@ -834,18 +838,24 @@ def _place_word(
                 "version",
                 "I couldn't finish the new sequence, so I didn't keep a partial copy. "
                 "Say if you want me to try again.",
+                next="Ask me to preview and save this Word draft again.",
             )
         state = empty_sequence_state(module, child, parent=None, reason=reason)
     else:
         try:
             clone_sequence(module, parent_number, child, reason=reason)
         except FileExistsError:
-            return refuse("version", f"{child_id} already exists. Preview again.")
+            return refuse(
+                "version",
+                f"{child_id} already exists. Preview again.",
+                next="Ask me to preview filing this Word draft again, then save.",
+            )
         except SequenceCloneError:
             return refuse(
                 "version",
                 "I couldn't finish the new sequence, so I didn't keep a partial copy. "
                 "Say if you want me to try again.",
+                next="Ask me to preview and save this Word draft again.",
             )
         dest = sequence_dir(module, child) / "output" / f"{child_id}.docx"
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -1011,15 +1021,24 @@ def _file_photo(
     """Show a photo to the model, then file the words it reads."""
     prepared = prepare_photo(path)
     if prepared.get("ok") is not True:
-        return refuse("intake", str(prepared.get("reason")))
+        return refuse(
+            "intake",
+            str(prepared.get("reason")),
+            next="Upload a clear PNG, JPEG, GIF, or WEBP photo into loose/ and try again.",
+        )
     if create or roll_forward:
         return refuse(
             "intake",
             "This is a photo, not a Word draft. Name the module and I'll file the words for every sequence.",
+            next="Name the module to file this photo on, without starting a new module or rolling forward a Word draft.",
         )
     if module is None:
         if confirm_phase == SAVE:
-            return refuse("intake", UNIDENTIFIED_CONFIRM)
+            return refuse(
+                "intake",
+                UNIDENTIFIED_CONFIRM,
+                next="Name the module this photo belongs to, then ask me to preview it.",
+            )
         body = _module_list(path, confirm_phase, word=False)
         body["kind"] = "photo"
         body["needs_reading"] = True
@@ -1040,10 +1059,18 @@ def _file_photo(
             next="Send a standard module code such as CS101 or URB7010.",
         )
     if is_archived(module):
-        return refuse("intake", f"{module} is archived. Unarchive it before filing this document.")
+        return refuse(
+            "intake",
+            f"{module} is archived. Unarchive it before filing this document.",
+            next=f"Unarchive {module} first, or name an active module to file this photo on.",
+        )
     text, problem = clean_reading(reading)
     if problem:
-        return refuse("intake", problem)
+        return refuse(
+            "intake",
+            problem,
+            next="Send the visible words from the photo as plain text, or upload a clearer photo.",
+        )
     shown = {
         "media_type": prepared["media_type"],
         "prompt": prepared["prompt"],
@@ -1052,7 +1079,11 @@ def _file_photo(
     }
     if text is None:
         if confirm_phase == SAVE:
-            return refuse("intake", "Show the words from this photo first. Nothing was filed.")
+            return refuse(
+                "intake",
+                "Show the words from this photo first. Nothing was filed.",
+                next="Ask me to read the photo and show the words first, then save.",
+            )
         return {
             "ok": True,
             "name": path.name,
@@ -1171,6 +1202,7 @@ def essay_intake(
         return refuse(
             "intake",
             "Say whether this is a new module or a roll-forward onto a module you already have.",
+            next="Choose either a new module or a roll-forward onto an existing module, then try again.",
         )
     if create is not True and create:
         return refuse("intake", "create is yes or no.", next="Send create as yes or no.")
@@ -1179,9 +1211,17 @@ def essay_intake(
     try:
         path = confine(unassigned_dir(), name)
     except ValueError as exc:
-        return refuse("intake", str(exc))
+        return refuse(
+            "intake",
+            str(exc),
+            next="Use a plain filename inside loose/, then try again.",
+        )
     if not path.is_file():
-        return refuse("intake", f"{name} is not in loose/.")
+        return refuse(
+            "intake",
+            f"{name} is not in loose/.",
+            next="Check the filename in loose/ or move the file into loose/ first, then try again.",
+        )
     if is_photo_name(path.name):
         return _file_photo(
             path,
@@ -1197,25 +1237,35 @@ def essay_intake(
         return refuse(
             "intake",
             "Name the module. I roll this forward onto that module's next sequence.",
+            next="Name the module code to roll this Word draft forward onto, then try again.",
         )
     if rollForward and path.suffix.lower() != ".docx":
         return refuse(
             "intake",
             "That file isn't a Word draft, so I can't roll it forward. "
             "Name the module if you want it filed for every sequence.",
+            next="Name the module without rolling forward to file this document for every sequence.",
         )
 
     identified = False
     if module is None:
         if path.suffix.lower() != ".docx":
             if confirm_phase == SAVE:
-                return refuse("intake", UNIDENTIFIED_CONFIRM)
+                return refuse(
+                    "intake",
+                    UNIDENTIFIED_CONFIRM,
+                    next="Name the module this file belongs to, then ask me to preview it.",
+                )
             return _module_list(path, confirm_phase, word=False)
         _, paragraphs = _docx_parts(path)
         found = _identify(paragraphs)
         if found is None:
             if confirm_phase == SAVE:
-                return refuse("intake", UNIDENTIFIED_CONFIRM)
+                return refuse(
+                    "intake",
+                    UNIDENTIFIED_CONFIRM,
+                    next="Pick a module to roll this Word draft onto, or name a new module, then ask me to preview it.",
+                )
             return _module_list(path, confirm_phase, word=True)
         module = found
         identified = True
@@ -1228,7 +1278,11 @@ def essay_intake(
             next="Send a standard module code such as CS101 or URB7010.",
         )
     if is_archived(module):
-        return refuse("intake", f"{module} is archived. Unarchive it before filing this document.")
+        return refuse(
+            "intake",
+            f"{module} is archived. Unarchive it before filing this document.",
+            next=f"Unarchive {module} first, or name an active module to file this document on.",
+        )
 
     classified = _against_module(path, module)
     summary = classified["summary"]
@@ -1249,7 +1303,11 @@ def essay_intake(
 
 def _new_from_word(path: Path, confirm_phase: str, module: str | None) -> dict[str, Any]:
     if not isinstance(module, str):
-        return refuse("intake", "Name the module code for the new essay, such as MOD1008AA.")
+        return refuse(
+            "intake",
+            "Name the module code for the new essay, such as MOD1008AA.",
+            next="Send a standard module code such as CS101 or URB7010 to start the new essay.",
+        )
     error = essay_id_error(module)
     if error:
         return refuse(
@@ -1258,11 +1316,16 @@ def _new_from_word(path: Path, confirm_phase: str, module: str | None) -> dict[s
             next="Send a standard module code such as CS101 or URB7010.",
         )
     if is_archived(module):
-        return refuse("intake", f"{module} is archived. Unarchive it before filing this document.")
+        return refuse(
+            "intake",
+            f"{module} is archived. Unarchive it before filing this document.",
+            next=f"Unarchive {module} first, or name an active module code for the new essay.",
+        )
     if path.suffix.lower() != ".docx":
         return refuse(
             "intake",
             "A new essay from Word needs a Word file. Name the module if you want this one filed for every sequence.",
+            next="Use a Word (.docx) file to start a new essay, or file this document on the module without starting a new essay.",
         )
     headings, paragraphs = _docx_parts(path)
     child = _fresh_child(module)
@@ -1306,7 +1369,11 @@ def _file_named(
     elif kind == "output":
         target = _roll_target(module)
         if isinstance(target, str):
-            return refuse("intake", target)
+            return refuse(
+                "intake",
+                target,
+                next=f"Start a new sequence on {module}, or say if this Word file should start a new module.",
+            )
         parent, child = target
     else:
         parent, child = None, None

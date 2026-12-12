@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import io
 import json
+import struct
 import zipfile
+import zlib
 from pathlib import Path
 
 from docx import Document
@@ -950,10 +953,15 @@ def test_intake_brief_routing_enforces_path_confinement_and_toctou_guard(workspa
     loose = workspace / "loose"
     loose.mkdir(parents=True, exist_ok=True)
 
-    # Path traversal refused.
+    # Path traversal refused with plain-English reason and next step.
     traversal = essay_intake("../URB7040-assignment-brief.md", "preview", module)
     assert traversal["ok"] is False
     assert traversal["refused"] == "intake"
+    assert traversal["wrote"] is False
+    assert traversal["stored"] is False
+    assert "escapes" in traversal["reason"].casefold()
+    assert isinstance(traversal.get("next"), str) and traversal["next"].strip()
+    assert "loose/" in traversal["next"]
 
     # Malformed module code refused with plain-English reason and next step.
     (loose / "URB7040-assignment-brief.md").write_text(
@@ -973,7 +981,7 @@ def test_intake_brief_routing_enforces_path_confinement_and_toctou_guard(workspa
         assert isinstance(bad_mod.get("next"), str) and bad_mod["next"].strip()
         assert "module code" in bad_mod["next"].casefold()
 
-    # Symlink in loose/ refused.
+    # Symlink escaping loose/ and absolute path refused with plain-English next step.
     outside = workspace / "outside-brief.md"
     outside.write_text("Question: Outside secret?\n", encoding="utf-8")
     link = loose / "linked-brief.md"
@@ -981,6 +989,41 @@ def test_intake_brief_routing_enforces_path_confinement_and_toctou_guard(workspa
     sym = essay_intake("linked-brief.md", "preview", module)
     assert sym["ok"] is False
     assert sym["refused"] == "intake"
+    assert sym["wrote"] is False
+    assert sym["stored"] is False
+    assert "escapes" in sym["reason"].casefold()
+    assert isinstance(sym.get("next"), str) and sym["next"].strip()
+    assert "loose/" in sym["next"]
+
+    abs_path = essay_intake(str(outside.resolve()), "preview", module)
+    assert abs_path["ok"] is False
+    assert abs_path["refused"] == "intake"
+    assert abs_path["wrote"] is False
+    assert abs_path["stored"] is False
+    assert "absolute" in abs_path["reason"].casefold()
+    assert isinstance(abs_path.get("next"), str) and abs_path["next"].strip()
+    assert "loose/" in abs_path["next"]
+
+    # Photo filed with create=True refused as intake with a plain-English next step.
+    def _png_chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00"))
+        + _png_chunk(b"IEND", b"")
+    )
+    (loose / "notes-photo.png").write_bytes(png_bytes)
+    photo_create = essay_intake("notes-photo.png", "preview", "../EVIL", create=True)
+    assert photo_create["ok"] is False
+    assert photo_create["refused"] == "intake"
+    assert photo_create["wrote"] is False
+    assert photo_create["stored"] is False
+    assert isinstance(photo_create.get("reason"), str) and photo_create["reason"].strip()
+    assert isinstance(photo_create.get("next"), str) and photo_create["next"].strip()
 
     # TOCTOU: if brief.md appears between preview and save, save refuses without clobbering.
     preview = essay_intake("URB7040-assignment-brief.md", "preview", module)
@@ -995,3 +1038,42 @@ def test_intake_brief_routing_enforces_path_confinement_and_toctou_guard(workspa
     assert (
         brief_path.read_text(encoding="utf-8") == "Genre: essay\nQuestion: Planted before save?\n"
     )
+
+
+def test_every_intake_refusal_includes_plain_english_next():
+    intake_path = (
+        Path(__file__).resolve().parents[1] / "src" / "essay_writer" / "workspace" / "intake.py"
+    )
+    tree = ast.parse(intake_path.read_text(encoding="utf-8"))
+    refuse_calls: list[ast.Call] = []
+    missing_next: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+        if name != "refuse":
+            continue
+        refuse_calls.append(node)
+        next_kw = next((kw for kw in node.keywords if kw.arg == "next"), None)
+        if next_kw is None:
+            missing_next.append(node.lineno)
+            continue
+        val = next_kw.value
+        if isinstance(val, ast.Constant):
+            if not isinstance(val.value, str) or not val.value.strip():
+                missing_next.append(node.lineno)
+        elif isinstance(val, ast.JoinedStr):
+            has_text = any(
+                isinstance(part, ast.Constant)
+                and isinstance(part.value, str)
+                and bool(part.value.strip())
+                for part in val.values
+            )
+            if not has_text:
+                missing_next.append(node.lineno)
+        else:
+            missing_next.append(node.lineno)
+
+    assert len(refuse_calls) >= 20
+    assert missing_next == [], f"refuse() calls in intake.py missing next=: {missing_next}"
