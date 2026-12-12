@@ -955,14 +955,23 @@ def test_intake_brief_routing_enforces_path_confinement_and_toctou_guard(workspa
     assert traversal["ok"] is False
     assert traversal["refused"] == "intake"
 
-    # Malformed module code refused.
+    # Malformed module code refused with plain-English reason and next step.
     (loose / "URB7040-assignment-brief.md").write_text(
         "Module code: URB7040\nQuestion: How do wetlands store floodwater?\n",
         encoding="utf-8",
     )
-    bad_mod = essay_intake("URB7040-assignment-brief.md", "preview", "../EVIL")
-    assert bad_mod["ok"] is False
-    assert bad_mod["refused"] == "essay-id"
+    for bad_mod in (
+        essay_intake("URB7040-assignment-brief.md", "preview", "../EVIL"),
+        essay_intake("URB7040-assignment-brief.md", "preview", "../EVIL", create=True),
+    ):
+        assert bad_mod["ok"] is False
+        assert bad_mod["refused"] == "essay-id"
+        assert bad_mod["wrote"] is False
+        assert bad_mod["stored"] is False
+        assert isinstance(bad_mod.get("reason"), str) and bad_mod["reason"].strip()
+        assert "module code" in bad_mod["reason"].casefold()
+        assert isinstance(bad_mod.get("next"), str) and bad_mod["next"].strip()
+        assert "module code" in bad_mod["next"].casefold()
 
     # Symlink in loose/ refused.
     outside = workspace / "outside-brief.md"

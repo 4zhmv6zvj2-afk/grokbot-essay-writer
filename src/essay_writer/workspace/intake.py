@@ -1034,7 +1034,11 @@ def _file_photo(
         return body
     error = essay_id_error(module)
     if error:
-        return refuse("essay-id", error)
+        return refuse(
+            "essay-id",
+            error,
+            next="Send a standard module code such as CS101 or URB7010.",
+        )
     if is_archived(module):
         return refuse("intake", f"{module} is archived. Unarchive it before filing this document.")
     text, problem = clean_reading(reading)
@@ -1218,7 +1222,11 @@ def essay_intake(
 
     error = essay_id_error(module)
     if error:
-        return refuse("essay-id", error)
+        return refuse(
+            "essay-id",
+            error,
+            next="Send a standard module code such as CS101 or URB7010.",
+        )
     if is_archived(module):
         return refuse("intake", f"{module} is archived. Unarchive it before filing this document.")
 
@@ -1244,7 +1252,11 @@ def _new_from_word(path: Path, confirm_phase: str, module: str | None) -> dict[s
         return refuse("intake", "Name the module code for the new essay, such as MOD1008AA.")
     error = essay_id_error(module)
     if error:
-        return refuse("essay-id", error)
+        return refuse(
+            "essay-id",
+            error,
+            next="Send a standard module code such as CS101 or URB7010.",
+        )
     if is_archived(module):
         return refuse("intake", f"{module} is archived. Unarchive it before filing this document.")
     if path.suffix.lower() != ".docx":
@@ -1387,7 +1399,11 @@ def _file_named(
             try:
                 dest = confine(dest_dir, str(brief_target))
             except ValueError as exc:
-                return refuse("intake", str(exc))
+                return refuse(
+                    "intake",
+                    str(exc),
+                    next="Use a plain filename inside the module folder, then try again.",
+                )
             exact_brief = path.name.lower() in BRIEF_NAMES
             brief_text = classified.get("brief_text")
             if not exact_brief and isinstance(brief_text, str):
