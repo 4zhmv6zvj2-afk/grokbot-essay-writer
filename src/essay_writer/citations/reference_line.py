@@ -9,11 +9,13 @@ date, and it does not read which mid office is doing the file work.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from typing import Any
 
 from essay_writer.citations.cite_open import (
     apply_opened_citation,
     normalize_author_string,
+    normalize_personal_surname,
     page_span_printed,
     page_value_kind,
     printed_pages_for,
@@ -21,6 +23,10 @@ from essay_writer.citations.cite_open import (
 from essay_writer.citations.textutil import (
     bare_surname,
     family_name,
+)
+from essay_writer.research.sources import (
+    is_organisation_name,
+    split_natural_person,
 )
 
 JOURNAL_SHAPE = (
@@ -58,6 +64,88 @@ _ET_AL = re.compile(r"\bet al\.", re.IGNORECASE)
 _BIBLIO_TAIL = re.compile(r"^['‘][^'’]+['’](?:\s*,\s*[^.]*)?\.?$")
 _PAGE_RANGE = re.compile(r"^\d+\s*[-–—]\s*\d+$")
 _ORDINAL_EDITION = re.compile(r"^(\d+)(st|nd|rd|th)$", re.IGNORECASE)
+_HYPHEN_CHARS = str.maketrans({"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-"})
+_AUTHOR_SPLIT = re.compile(r"\s+(?:and|&)\s+", re.IGNORECASE)
+_ET_AL_TAIL = re.compile(r"(\s+et\s+al\.?\s*)$", re.IGNORECASE)
+
+
+def given_initials(given: str) -> str:
+    """Initials for a given-name string, preserving hyphenated initials."""
+    parts: list[str] = []
+    for token in given.translate(_HYPHEN_CHARS).split():
+        if "-" in token:
+            subparts: list[str] = []
+            for sub in token.split("-"):
+                letters = [
+                    f"{ch.upper()}."
+                    for piece in sub.split(".")
+                    if (ch := next((c for c in piece if c.isalpha()), ""))
+                ]
+                if letters:
+                    subparts.append("".join(letters))
+            if subparts:
+                parts.append("-".join(subparts))
+            continue
+        for piece in token.split("."):
+            ch = next((c for c in piece if c.isalpha()), "")
+            if ch:
+                parts.append(f"{ch.upper()}.")
+    return "".join(parts)
+
+
+def _join_harvard_authors(parts: Sequence[str]) -> str:
+    if not parts:
+        return ""
+    if len(parts) == 1:
+        return parts[0]
+    if len(parts) == 2:
+        return f"{parts[0]} and {parts[1]}"
+    return ", ".join(parts[:-1]) + f" and {parts[-1]}"
+
+
+def format_harvard_author(author: str, *, organisation: bool = False) -> str:
+    """Format personal given-name-first authors as ``Family, Initials.`` while keeping organisations intact."""
+    if not isinstance(author, str) or not author.strip():
+        return author
+    cleaned = author.strip()
+    if organisation:
+        return cleaned
+    normalized = normalize_author_string(cleaned, organisation=False)
+    if is_organisation_name(normalized) or "," in normalized or ";" in normalized:
+        return normalized
+    suffix = ""
+    et_al = _ET_AL_TAIL.search(normalized)
+    if et_al is not None:
+        head = normalized[: et_al.start()].strip()
+        suffix = et_al.group(1)
+    else:
+        head = normalized
+    if not head or is_organisation_name(head):
+        return normalized
+    chunks = [chunk.strip() for chunk in _AUTHOR_SPLIT.split(head) if chunk.strip()]
+    if not chunks:
+        return normalized
+    rendered: list[str] = []
+    converted = False
+    for chunk in chunks:
+        if is_organisation_name(chunk):
+            rendered.append(chunk)
+            continue
+        split = split_natural_person(chunk)
+        if split is not None:
+            family, given = split
+            family = normalize_personal_surname(family)
+            initials = given_initials(given)
+            rendered.append(f"{family}, {initials}" if initials else family)
+            converted = True
+            continue
+        if len(chunk.split()) == 1:
+            rendered.append(chunk)
+            continue
+        return normalized
+    if not converted:
+        return normalized
+    return _join_harvard_authors(rendered) + suffix
 
 
 def _clean(value: object) -> str | None:
@@ -167,7 +255,7 @@ def reference_parts(
         source = dict(apply_opened_citation(source))
     author = _clean(source.get("author"))
     if author:
-        author = normalize_author_string(author, organisation=source.get("organisation") is True)
+        author = format_harvard_author(author, organisation=source.get("organisation") is True)
     year = _clean(source.get("year"))
     title = _clean(source.get("title"))
     container = _clean(source.get("container"))
@@ -315,7 +403,7 @@ def _real_sentences(text: str) -> list[str]:
 def _drop_in_text(text: str, source: dict[str, Any]) -> str:
     author = _clean(source.get("author"))
     if author:
-        author = normalize_author_string(author, organisation=source.get("organisation") is True)
+        author = format_harvard_author(author, organisation=source.get("organisation") is True)
     year = _clean(source.get("year"))
     if not author or not year:
         return text
@@ -351,7 +439,7 @@ def _cite_only(text: str, source: dict[str, Any], line: str) -> bool:
         return True
     author = _clean(source.get("author"))
     if author:
-        author = normalize_author_string(author, organisation=source.get("organisation") is True)
+        author = format_harvard_author(author, organisation=source.get("organisation") is True)
     year = _clean(source.get("year"))
     if not author or not year:
         return False
@@ -430,7 +518,7 @@ def _surname_only(text: str, source: dict[str, Any]) -> bool:
         return True
     author = _clean(source.get("author")) or ""
     if author:
-        author = normalize_author_string(author, organisation=source.get("organisation") is True)
+        author = format_harvard_author(author, organisation=source.get("organisation") is True)
     family = family_name(author) if author else ""
     last = family.split()[-1] if family else ""
     if last and re.fullmatch(
