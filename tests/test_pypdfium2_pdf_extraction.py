@@ -2,44 +2,75 @@
 
 from __future__ import annotations
 
-import hashlib
+import base64
 import json
-import struct
 from pathlib import Path
 
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from helpers import open_sequence
 
 from essay_writer.citations import cite_open
 from essay_writer.citations.not_in_sources import read_gathered_text
 from essay_writer.word.gates import unquoted_exact
 
-_PDF_PAD = bytes.fromhex("28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A")
+# Pre-built AES-128 (ISO 32000-1 V=4/R=4) owner-locked PDF with an empty user password
+# containing:
+#   "Alice Example (2022) Encrypted academic paper"
+#   "Regional terminals absorb seasonal congestion shocks."
+#   "19"
+_AES128_EMPTY_USER_PASSWORD_PDF_B64 = (
+    "JVBERi0xLjYKJeLjz9MKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4K"
+    "ZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4K"
+    "ZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAg"
+    "MCA2MTIgNzkyXSAvUmVzb3VyY2VzIDw8IC9Gb250IDw8IC9GMSA0IDAgUiA+PiA+PiAvQ29udGVu"
+    "dHMgNSAwIFIgPj4KZW5kb2JqCjQgMCBvYmoKPDwgL1R5cGUgL0ZvbnQgL1N1YnR5cGUgL1R5cGUx"
+    "IC9CYXNlRm9udCAvSGVsdmV0aWNhIC9FbmNvZGluZyAvV2luQW5zaUVuY29kaW5nID4+CmVuZG9i"
+    "ago1IDAgb2JqCjw8IC9MZW5ndGggMTkyID4+CnN0cmVhbQpmZWRjYmE5ODc2NTQzMjEwISketptx"
+    "QmCogeOkgNkOROdy+yi6XYNS8PqJIc8XcUTBqinNDSNQFXV3ShGZD3qdF43lLNpHsxAx3jPzzAna"
+    "4nj9U8SOQlhBZta5L8Us4k5YSOdXH3WZwAMsqw5LXxVKwax38ubwrPRhDhSBnH6EBgO0TMj2OZlk"
+    "E3SzlDOABeLJ8UWCxo53LppmbZ3vQjwyF51k7OhBQZqO+3hRa55hv7m5Lvkd8A1ypRe+PkdrqekK"
+    "ZW5kc3RyZWFtCmVuZG9iago2IDAgb2JqCjw8IC9GaWx0ZXIgL1N0YW5kYXJkIC9WIDQgL1IgNCAv"
+    "TGVuZ3RoIDEyOCAvUCAtNCAvTyA8MTY2RjFBNjgwRDcxMUVCMkZCMTE1N0Q5NDQyRDg4RTk2NTRE"
+    "Qzk3OUI2M0ZGNTcwODdEQUYzNkJCMDc3OURDND4gL1UgPEQzQ0Q1NzRCNTZEQzVGOEUxQTE5QjVF"
+    "Rjc2QjQyMjFDMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA+IC9DRiA8PCAvU3RkQ0Yg"
+    "PDwgL0F1dGhFdmVudCAvRG9jT3BlbiAvQ0ZNIC9BRVNWMiAvTGVuZ3RoIDE2ID4+ID4+IC9TdG1G"
+    "IC9TdGRDRiAvU3RyRiAvU3RkQ0YgPj4KZW5kb2JqCnhyZWYKMCA3CjAwMDAwMDAwMDAgNjU1MzUg"
+    "ZiAKMDAwMDAwMDAxNSAwMDAwMCBuIAowMDAwMDAwMDY0IDAwMDAwIG4gCjAwMDAwMDAxMjEgMDAw"
+    "MDAgbiAKMDAwMDAwMDI0NyAwMDAwMCBuIAowMDAwMDAwMzQ0IDAwMDAwIG4gCjAwMDAwMDA1ODcg"
+    "MDAwMDAgbiAKdHJhaWxlcgo8PCAvU2l6ZSA3IC9Sb290IDEgMCBSIC9FbmNyeXB0IDYgMCBSIC9J"
+    "RCBbPDMwMzEzMjMzMzQzNTM2MzczODM5NjE2MjYzNjQ2NTY2PiA8MzAzMTMyMzMzNDM1MzYzNzM4"
+    "Mzk2MTYyNjM2NDY1NjY+XSA+PgpzdGFydHhyZWYKODg2CiUlRU9GCg=="
+)
 
-
-def _rc4(key: bytes, data: bytes) -> bytes:
-    s = list(range(256))
-    j = 0
-    for i in range(256):
-        j = (j + s[i] + key[i % len(key)]) & 0xFF
-        s[i], s[j] = s[j], s[i]
-    out = bytearray()
-    i = 0
-    j = 0
-    for byte in data:
-        i = (i + 1) & 0xFF
-        j = (j + s[i]) & 0xFF
-        s[i], s[j] = s[j], s[i]
-        out.append(byte ^ s[(s[i] + s[j]) & 0xFF])
-    return bytes(out)
+# Pre-built AES-128 (ISO 32000-1 V=4/R=4) encrypted PDF requiring a non-empty user password
+# containing:
+#   "Locked content should not leak as raw bytes."
+_AES128_LOCKED_USER_PASSWORD_PDF_B64 = (
+    "JVBERi0xLjYKJeLjz9MKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4K"
+    "ZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4K"
+    "ZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAg"
+    "MCA2MTIgNzkyXSAvUmVzb3VyY2VzIDw8IC9Gb250IDw8IC9GMSA0IDAgUiA+PiA+PiAvQ29udGVu"
+    "dHMgNSAwIFIgPj4KZW5kb2JqCjQgMCBvYmoKPDwgL1R5cGUgL0ZvbnQgL1N1YnR5cGUgL1R5cGUx"
+    "IC9CYXNlRm9udCAvSGVsdmV0aWNhIC9FbmNvZGluZyAvV2luQW5zaUVuY29kaW5nID4+CmVuZG9i"
+    "ago1IDAgb2JqCjw8IC9MZW5ndGggOTYgPj4Kc3RyZWFtCmZlZGNiYTk4NzY1NDMyMTC2nas9FwAa"
+    "KpeJSjIvSiWGKDtreyDxH4AWuqj5aYcJjo31hziEv12OqqqqB9AKedh1qu6yZz5IqJOTwqKsqnEo"
+    "XZ/8eWdloJvCaFXIwXtAsQplbmRzdHJlYW0KZW5kb2JqCjYgMCBvYmoKPDwgL0ZpbHRlciAvU3Rh"
+    "bmRhcmQgL1YgNCAvUiA0IC9MZW5ndGggMTI4IC9QIC00IC9PIDw0Q0I1MzU1MjI2NzZCOTgzRkU2"
+    "MjZBQTcwNDk5RDdBRjNFRTk4OEFCNjYxOTlEMEY1MkQ3NTJCQkZBMjQ0MjZFPiAvVSA8REE4NEFD"
+    "NzZBMUY4RjBEM0JGOEFFRjEwRTBBNTdGQzQwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw"
+    "MD4gL0NGIDw8IC9TdGRDRiA8PCAvQXV0aEV2ZW50IC9Eb2NPcGVuIC9DRk0gL0FFU1YyIC9MZW5n"
+    "dGggMTYgPj4gPj4gL1N0bUYgL1N0ZENGIC9TdHJGIC9TdGRDRiA+PgplbmRvYmoKeHJlZgowIDcK"
+    "MDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDE1IDAwMDAwIG4gCjAwMDAwMDAwNjQgMDAwMDAg"
+    "biAKMDAwMDAwMDEyMSAwMDAwMCBuIAowMDAwMDAwMjQ3IDAwMDAwIG4gCjAwMDAwMDAzNDQgMDAw"
+    "MDAgbiAKMDAwMDAwMDQ5MCAwMDAwMCBuIAp0cmFpbGVyCjw8IC9TaXplIDcgL1Jvb3QgMSAwIFIg"
+    "L0VuY3J5cHQgNiAwIFIgL0lEIFs8MzAzMTMyMzMzNDM1MzYzNzM4Mzk2MTYyNjM2NDY1NjY+IDwz"
+    "MDMxMzIzMzM0MzUzNjM3MzgzOTYxNjI2MzY0NjU2Nj5dID4+CnN0YXJ0eHJlZgo3ODkKJSVFT0YK"
+)
 
 
 def _assemble_pdf(
     objects: dict[int, bytes],
     *,
     root_id: int = 1,
-    encrypt_id: int | None = None,
-    file_id: bytes | None = None,
 ) -> bytes:
     """Assemble a valid PDF 1.6 document with an accurate byte-offset xref table."""
     max_id = max(objects)
@@ -55,16 +86,10 @@ def _assemble_pdf(
     out.extend(b"0000000000 65535 f \n")
     for obj_id in range(1, max_id + 1):
         out.extend(f"{offsets[obj_id]:010d} 00000 n \n".encode("ascii"))
-    trailer_parts = [f"/Size {max_id + 1}", f"/Root {root_id} 0 R"]
-    if encrypt_id is not None:
-        trailer_parts.append(f"/Encrypt {encrypt_id} 0 R")
-    if file_id is not None:
-        hex_id = file_id.hex().upper()
-        trailer_parts.append(f"/ID [<{hex_id}> <{hex_id}>]")
     out.extend(
-        ("trailer\n<< " + " ".join(trailer_parts) + f" >>\nstartxref\n{xref_pos}\n%%EOF\n").encode(
-            "ascii"
-        )
+        (
+            f"trailer\n<< /Size {max_id + 1} /Root {root_id} 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n"
+        ).encode("ascii")
     )
     return bytes(out)
 
@@ -185,78 +210,6 @@ def _tj_kerning_pdf(tj_array_expr: str) -> bytes:
     return _assemble_pdf(objects)
 
 
-def _aes128_encrypted_pdf(lines: list[str], *, user_password: bytes = b"") -> bytes:
-    """Build an AES-128 (V=4, R=4) encrypted PDF with the given user password and owner lock."""
-    file_id = b"0123456789abcdef"
-    perms = -4  # All standard permissions except reserved bits
-
-    owner_padded = (b"owner-lock" + _PDF_PAD)[:32]
-    user_padded = (user_password + _PDF_PAD)[:32]
-    owner_hash = hashlib.md5(owner_padded, usedforsecurity=False).digest()
-    for _ in range(50):
-        owner_hash = hashlib.md5(owner_hash, usedforsecurity=False).digest()
-    owner_rc4_key = owner_hash[:16]
-    o_val = _rc4(owner_rc4_key, user_padded)
-    for i in range(1, 20):
-        o_val = _rc4(bytes(b ^ i for b in owner_rc4_key), o_val)
-
-    file_hash = hashlib.md5(
-        user_padded + o_val + struct.pack("<i", perms) + file_id, usedforsecurity=False
-    ).digest()
-    for _ in range(50):
-        file_hash = hashlib.md5(file_hash[:16], usedforsecurity=False).digest()
-    file_key = file_hash[:16]
-
-    u_hash = hashlib.md5(_PDF_PAD + file_id, usedforsecurity=False).digest()
-    u_val = _rc4(file_key, u_hash)
-    for i in range(1, 20):
-        u_val = _rc4(bytes(b ^ i for b in file_key), u_val)
-    u_val = u_val + b"\x00" * 16
-
-    def _aes_encrypt_stream(obj_num: int, plaintext: bytes) -> bytes:
-        obj_key = hashlib.md5(
-            file_key + struct.pack("<I", obj_num)[:3] + struct.pack("<H", 0) + b"sAlT",
-            usedforsecurity=False,
-        ).digest()[:16]
-        iv = b"fedcba9876543210"
-        pad_len = 16 - (len(plaintext) % 16)
-        padded = plaintext + bytes([pad_len] * pad_len)
-        encryptor = Cipher(algorithms.AES(obj_key), modes.CBC(iv)).encryptor()
-        return iv + encryptor.update(padded) + encryptor.finalize()
-
-    ops = ["BT", "/F1 12 Tf", "72 720 Td"]
-    for idx, line in enumerate(lines):
-        if idx > 0:
-            ops.append("0 -18 Td")
-        escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-        ops.append(f"({escaped}) Tj")
-    ops.append("ET")
-    plain_stream = "\n".join(ops).encode("latin-1")
-    enc_stream = _aes_encrypt_stream(5, plain_stream)
-
-    objects = {
-        1: b"<< /Type /Catalog /Pages 2 0 R >>",
-        2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        3: (
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
-        ),
-        4: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
-        5: (
-            f"<< /Length {len(enc_stream)} >>\nstream\n".encode("ascii")
-            + enc_stream
-            + b"\nendstream"
-        ),
-        6: (
-            f"<< /Filter /Standard /V 4 /R 4 /Length 128 /P {perms} "
-            f"/O <{o_val.hex().upper()}> /U <{u_val.hex().upper()}> "
-            f"/CF << /StdCF << /AuthEvent /DocOpen /CFM /AESV2 /Length 16 >> >> "
-            f"/StmF /StdCF /StrF /StdCF >>"
-        ).encode("ascii"),
-    }
-    return _assemble_pdf(objects, encrypt_id=6, file_id=file_id)
-
-
 def test_tounicode_cmap_and_ligatures_extract_cleanly(tmp_path: Path) -> None:
     """CID/ToUnicode hex glyph streams and Unicode ligatures decode cleanly to searchable text."""
     pdf_bytes = _tounicode_pdf(
@@ -305,14 +258,7 @@ def test_tj_kerning_array_reconstructs_single_line_sentence(workspace: Path) -> 
 
 def test_aes128_empty_user_password_pdf_extracts_text(tmp_path: Path) -> None:
     """AES-128 owner-locked PDFs with an empty user password extract cleanly."""
-    pdf_bytes = _aes128_encrypted_pdf(
-        [
-            "Alice Example (2022) Encrypted academic paper",
-            "Regional terminals absorb seasonal congestion shocks.",
-            "19",
-        ],
-        user_password=b"",
-    )
+    pdf_bytes = base64.b64decode(_AES128_EMPTY_USER_PASSWORD_PDF_B64)
     pdf_path = tmp_path / "encrypted.pdf"
     pdf_path.write_bytes(pdf_bytes)
 
@@ -325,10 +271,7 @@ def test_aes128_empty_user_password_pdf_extracts_text(tmp_path: Path) -> None:
 
 def test_aes128_nonempty_user_password_does_not_leak_ciphertext(tmp_path: Path) -> None:
     """A password-locked PDF requiring a user password records a gap instead of ciphertext noise."""
-    pdf_bytes = _aes128_encrypted_pdf(
-        ["Locked content should not leak as raw bytes."],
-        user_password=b"reader-pass",
-    )
+    pdf_bytes = base64.b64decode(_AES128_LOCKED_USER_PASSWORD_PDF_B64)
     pdf_path = tmp_path / "locked.pdf"
     pdf_path.write_bytes(pdf_bytes)
 
