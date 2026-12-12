@@ -138,9 +138,102 @@ def _fold_name(value: str) -> str:
     return value.replace("\u2019", "'").replace("\u2018", "'").replace("\u2010", "-")
 
 
+_INITIAL_SPLIT = re.compile(r"[.\-\u2010\u2011\u2012\u2013]+")
+_SURNAME_PART_SPLIT = re.compile(r"([-\u2010\u2011\u2012\u2013'’])")
+_SURNAME_WORD = re.compile(r"^[^\W\d_]+(?:[-\u2010\u2011\u2012\u2013'’][^\W\d_]+)*$")
+_ROMAN_SUFFIXES = frozenset({"II", "III", "IV", "VI", "VII", "VIII"})
+_ET_AL_TAIL = re.compile(r"(?:,\s*|\s+)(?:et\s+al\.?|and\s+others)\s*$", re.IGNORECASE)
+_PARTICLES = frozenset(
+    {
+        "af",
+        "av",
+        "bin",
+        "da",
+        "das",
+        "de",
+        "del",
+        "della",
+        "den",
+        "der",
+        "di",
+        "dos",
+        "du",
+        "ibn",
+        "la",
+        "le",
+        "te",
+        "ten",
+        "ter",
+        "van",
+        "vom",
+        "von",
+        "zu",
+        "zur",
+    }
+)
+
+
 def _is_initial(token: str) -> bool:
-    bare = token.rstrip(".")
-    return len(bare) == 1 and bare.isalpha() and bare[0].isupper()
+    if not token:
+        return False
+    if "." not in token:
+        return len(token) == 1 and token.isalpha() and token.isupper()
+    if not token.endswith("."):
+        return False
+    pieces = [piece for piece in _INITIAL_SPLIT.split(token) if piece]
+    return bool(pieces) and all(
+        len(piece) == 1 and piece.isalpha() and piece.isupper() for piece in pieces
+    )
+
+
+def _is_initials_only(value: str) -> bool:
+    words = value.split()
+    return bool(words) and all(_is_initial(word) for word in words)
+
+
+def _is_particle(word: str) -> bool:
+    bare = word.rstrip(".")
+    return bare == bare.casefold() and bare.casefold() in _PARTICLES
+
+
+def _is_personal_given_token(token: str) -> bool:
+    if not token or any(ch.isdigit() or ch in "()[]" for ch in token):
+        return False
+    if _is_initial(token):
+        return True
+    return any(ch.islower() for ch in token)
+
+
+def _lower_surname_tail(value: str) -> str:
+    return value.replace("\u0130", "i").lower().replace("i\u0307", "i")
+
+
+def _normalize_surname_case(value: str) -> str:
+    words = value.split()
+    if not words:
+        return value
+    changed = False
+    out: list[str] = []
+    for word in words:
+        letters = [ch for ch in word if ch.isalpha()]
+        if (
+            word not in _ROMAN_SUFFIXES
+            and _SURNAME_WORD.fullmatch(word) is not None
+            and len(letters) >= 2
+            and all(ch.isupper() for ch in letters)
+        ):
+            parts = _SURNAME_PART_SPLIT.split(word)
+            rendered = [
+                part
+                if not part or _SURNAME_PART_SPLIT.fullmatch(part) is not None
+                else part[0] + _lower_surname_tail(part[1:])
+                for part in parts
+            ]
+            out.append("".join(rendered))
+            changed = True
+        else:
+            out.append(word)
+    return " ".join(out) if changed else value
 
 
 def family_name(author: str) -> str:
@@ -590,7 +683,10 @@ def display_surname(words: list[str]) -> str:
         kept = kept[:-1]
     if not kept:
         return ""
-    return kept[-1].rstrip(".")
+    start = len(kept) - 1
+    while start > 0 and _is_particle(kept[start - 1]):
+        start -= 1
+    return " ".join(kept[start:]).rstrip(".")
 
 
 def author_groups(author: str) -> list[list[str]]:
@@ -629,16 +725,34 @@ def short_form(record: SourceRecord | Mapping[str, Any]) -> str:
         year = text(data.get("year"))
     if not year or not author:
         return ""
-    groups = author_groups(author)
-    if len(groups) == 1 and "," not in author:
-        shown = " ".join(groups[0]).strip()
-        if not shown:
-            return ""
-        return f"({shown}, {year})"
-    surnames = [name for name in (display_surname(words) for words in groups) if name]
+    if data.get("organisation") is True:
+        return f"({author}, {year})"
+    stripped = author.strip()
+    if "," not in stripped and is_organisation_name(stripped):
+        return f"({stripped}, {year})"
+    has_et_al = _ET_AL_TAIL.search(stripped) is not None
+    core = _ET_AL_TAIL.sub("", stripped).strip()
+    if not core:
+        return ""
+    people = _from_display(core)
+    surnames: list[str] = []
+    for person in people:
+        org = person.get("organisation")
+        if org:
+            surnames.append(org)
+            continue
+        family = person.get("family", "").strip()
+        if not family:
+            continue
+        if person.get("given"):
+            family = _normalize_surname_case(family)
+        if not _is_initials_only(family):
+            family = family.rstrip(".")
+        if family:
+            surnames.append(family)
     if not surnames:
         return ""
-    if len(surnames) >= 4:
+    if has_et_al or len(surnames) >= 4:
         shown = f"{surnames[0]} et al."
     elif len(surnames) == 2:
         shown = f"{surnames[0]} and {surnames[1]}"
@@ -865,6 +979,54 @@ def is_organisation_name(value: str) -> bool:
     return words[-1] == "bank" and any(word in _BANK_QUALIFIERS for word in words[:-1])
 
 
+def split_natural_person(value: str) -> tuple[str, str] | None:
+    """Split a given-name-first personal name into ``(family, given)``, or ``None``.
+
+    Returns ``None`` for single-word names, initials-only labels, organisations,
+    and all-caps acronyms (such as ``UK DEFRA`` or ``IPCC WGI``).
+    """
+    cleaned = value.strip()
+    if not cleaned or "," in cleaned or ";" in cleaned or is_organisation_name(cleaned):
+        return None
+    words = cleaned.split()
+    if len(words) < 2 or all(_is_initial(word) for word in words):
+        return None
+    end = len(words)
+    start = end - 2 if end >= 3 and words[-1] in _ROMAN_SUFFIXES else end - 1
+    while start > 0 and _is_particle(words[start - 1]):
+        start -= 1
+    if start <= 0:
+        return None
+    given_words = words[:start]
+    family_words = words[start:]
+    if not all(_is_personal_given_token(word) for word in given_words):
+        return None
+    if any(ch.isdigit() or ch in "()[]" for word in family_words for ch in word):
+        return None
+    if all(_is_initial(word) for word in family_words):
+        return None
+    return " ".join(family_words), " ".join(given_words)
+
+
+def _parse_single_author(value: str) -> dict[str, str] | None:
+    """One unsplit person or corporate author (no separating commas)."""
+    raw = value.strip()
+    if not raw:
+        return None
+    if is_organisation_name(raw):
+        return {"organisation": raw}
+    split = split_natural_person(raw)
+    if split is not None:
+        family, given = split
+        return {"family": family, "given": given}
+    words = raw.split()
+    if len(words) == 1:
+        return {"family": words[0]}
+    if all(not _is_personal_given_token(word) for word in words):
+        return {"organisation": raw}
+    return {"family": raw}
+
+
 def _parse_person(value: str) -> dict[str, str] | None:
     """One person or corporate author. A comma stores family, then given."""
     raw = value.strip()
@@ -878,20 +1040,58 @@ def _parse_person(value: str) -> dict[str, str] | None:
         if given.strip():
             person["given"] = given.strip()
         return person or None
-    if is_organisation_name(raw):
-        return {"organisation": raw}
-    words = raw.split()
-    if len(words) == 1:
-        return {"family": words[0]}
-    return {"family": words[-1], "given": " ".join(words[:-1])}
+    return _parse_single_author(raw)
+
+
+def _parse_comma_chunk(chunk: str) -> list[dict[str, str]]:
+    """Parse one chunk (between ';' or 'and'/'&') into one or more author dicts."""
+    raw = chunk.strip().rstrip(",").strip()
+    if not raw:
+        return []
+    if "," not in raw:
+        person = _parse_single_author(raw)
+        return [person] if person else []
+    parts = [piece.strip() for piece in raw.split(",") if piece.strip()]
+    if not parts:
+        return []
+    if len(parts) == 1:
+        person = _parse_single_author(parts[0])
+        return [person] if person else []
+    if len(parts) == 2:
+        return [{"family": parts[0], "given": parts[1]}]
+    found: list[dict[str, str]] = []
+    index = 0
+    while index < len(parts):
+        current = parts[index]
+        if (
+            index + 1 < len(parts)
+            and not _is_initials_only(current)
+            and _is_initials_only(parts[index + 1])
+        ):
+            found.append({"family": current, "given": parts[index + 1]})
+            index += 2
+            continue
+        single = _parse_single_author(current)
+        if single:
+            found.append(single)
+        index += 1
+    return found
 
 
 def _from_display(value: str) -> list[dict[str, str]]:
-    found: list[dict[str, str]] = []
-    for part in _JOINED_NAMES.split(value):
-        person = _parse_person(part)
-        if person:
-            found.append(person)
+    raw = value.strip()
+    if not raw:
+        return []
+    if ";" in raw:
+        found: list[dict[str, str]] = []
+        for piece in raw.split(";"):
+            found.extend(_from_display(piece))
+        return found
+    if "," not in raw and raw.casefold() in _ORG_EXACT:
+        return [{"organisation": raw}]
+    found = []
+    for part in _JOINED_NAMES.split(raw):
+        found.extend(_parse_comma_chunk(part))
     return found
 
 

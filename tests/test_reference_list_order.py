@@ -86,7 +86,7 @@ def test_okavango_king_and_no_author_title_pass_citation_report(tmp_path: Path) 
     refs = _reference_texts(data)
     assert refs == [
         "A strategic environmental water rights market for Delta reallocation (no date).",
-        f"{KING_AUTHOR} (no date) {KING_TITLE}.",
+        f"King, B.H., Shinn, J.E., Crews, K.A. and Young, K.R. (no date) {KING_TITLE}.",
         f"{PASTORAL_TITLE} (no date).",
     ]
     assert in_text([{"source_id": "king"}], sources) == "(King et al., no date)"
@@ -130,8 +130,8 @@ def test_same_author_same_year_letters_keep_no_date_a_and_b(tmp_path: Path) -> N
     refs = _reference_texts(data)
     assert refs == [
         f"{PASTORAL_TITLE} (no date).",
-        "Ada Smith (no date a) Apples in the basin.",
-        "Ada Smith (no date b) Bananas in the basin.",
+        "Smith, A. (no date a) Apples in the basin.",
+        "Smith, A. (no date b) Bananas in the basin.",
     ]
     assert in_text([{"source_id": "smith-a"}], sources, ["smith-a", "smith-b", "pastoral"]) == (
         "(Smith, no date a)"

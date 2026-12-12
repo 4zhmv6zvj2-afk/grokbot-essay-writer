@@ -20,7 +20,12 @@ from essay_writer.citations.cite_open import (
     normalize_author_string,
     normalize_personal_surname,
 )
-from essay_writer.citations.reference_line import reference_line
+from essay_writer.citations.reference_line import (
+    format_harvard_author,
+    given_initials,
+    reference_line,
+)
+from essay_writer.research.sources import is_organisation_name, split_natural_person
 
 Form = Literal["parenthetical", "narrative"]
 _STYLE = files("essay_writer.runtime").joinpath("cite-them-right.json")
@@ -110,6 +115,7 @@ def reference_list(cited_ids: Sequence[str], sources: Sequence[Mapping[str, Any]
         listed = _list_author(source, style)
         if listed:
             prepared["author"] = listed
+            prepared.pop("authors", None)
         lines.append(reference_line(prepared))
     return lines
 
@@ -231,13 +237,28 @@ def _inside(name: str, year: str, page_bit: str) -> str:
     return text
 
 
+def _is_plain_organisation(author: str) -> bool:
+    """True when an unflagged author string is a whole-string organisation or multi-word acronym."""
+    if not author or "," in author or ";" in author:
+        return False
+    if is_organisation_name(author):
+        return True
+    if _CONJUNCTION.search(author) or _ET_AL.search(author):
+        return False
+    words = author.split()
+    return len(words) >= 2 and not _initials_only(author) and split_natural_person(author) is None
+
+
 def _cite_name(source: Mapping[str, Any], style: Mapping[str, Any]) -> str:
     structured = _structured_families(source)
-    if not structured and source.get("organisation") is True:
-        author = _clean(source.get("author"))
-        if author:
-            return author
-    author = _clean(source.get("author")) or ""
+    raw_author = _clean(source.get("author")) or ""
+    if (
+        not structured
+        and raw_author
+        and (source.get("organisation") is True or _is_plain_organisation(raw_author))
+    ):
+        return raw_author
+    author = raw_author
     if not structured and author:
         author = normalize_author_string(author)
     if not structured and author and _ET_AL.search(author):
@@ -259,9 +280,16 @@ def _cite_name(source: Mapping[str, Any], style: Mapping[str, Any]) -> str:
 
 def _sort_name(source: Mapping[str, Any]) -> str:
     structured = _structured_families(source)
+    raw_author = _clean(source.get("author")) or ""
+    if (
+        not structured
+        and raw_author
+        and (source.get("organisation") is True or _is_plain_organisation(raw_author))
+    ):
+        return raw_author
     if not structured and source.get("organisation") is True:
-        return _clean(source.get("author")) or _clean(source.get("title")) or ""
-    author = normalize_author_string(_clean(source.get("author")) or "")
+        return _clean(source.get("title")) or ""
+    author = normalize_author_string(raw_author)
     names = structured if structured else _family_names(author)
     if names:
         return names[0]
@@ -300,31 +328,9 @@ def _structured_name(record: Mapping[str, Any]) -> str:
     return family
 
 
-_HYPHEN_CHARS = str.maketrans({"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-"})
-
-
 def _given_initials(given: str) -> str:
     """Initials for a given-name string, preserving hyphenated initials."""
-    parts: list[str] = []
-    for token in given.translate(_HYPHEN_CHARS).split():
-        if "-" in token:
-            subparts: list[str] = []
-            for sub in token.split("-"):
-                letters = [
-                    f"{ch.upper()}."
-                    for piece in sub.split(".")
-                    if (ch := next((c for c in piece if c.isalpha()), ""))
-                ]
-                if letters:
-                    subparts.append("".join(letters))
-            if subparts:
-                parts.append("-".join(subparts))
-            continue
-        for piece in token.split("."):
-            ch = next((c for c in piece if c.isalpha()), "")
-            if ch:
-                parts.append(f"{ch.upper()}.")
-    return "".join(parts)
+    return given_initials(given)
 
 
 def _join_authors(parts: Sequence[str], style: Mapping[str, Any] | None = None) -> str:
@@ -348,7 +354,7 @@ def _list_author(source: Mapping[str, Any], style: Mapping[str, Any] | None = No
     parts: list[str] = []
     for record in records:
         if isinstance(record, str):
-            piece = normalize_author_string(record.strip())
+            piece = format_harvard_author(record.strip())
         elif isinstance(record, Mapping):
             piece = _record_text(record)
         else:
@@ -516,13 +522,14 @@ def _initials_only(part: str) -> bool:
     return bool(words) and all(_initial_token(word) for word in words)
 
 
+_INITIAL_SEP = re.compile(r"[.\-\u2010\u2011\u2012\u2013]+")
+
+
 def _initial_token(token: str) -> bool:
-    if len(token) == 2 and token[0].isalpha() and token.endswith("."):
-        return True
-    letters = [piece for piece in token.split(".") if piece]
-    return bool(token.endswith(".") and letters) and all(
-        len(piece) == 1 and piece.isalpha() for piece in letters
-    )
+    if not token.endswith("."):
+        return False
+    letters = [piece for piece in _INITIAL_SEP.split(token) if piece]
+    return bool(letters) and all(len(piece) == 1 and piece.isalpha() for piece in letters)
 
 
 def _letters(sources: Sequence[Mapping[str, Any]], style: Mapping[str, Any]) -> dict[str, str]:
@@ -583,8 +590,9 @@ def _organisation_name(source: Mapping[str, Any]) -> str:
                 return ""
         if names:
             return _join_authors(names)
-    if source.get("organisation") is True:
-        return _clean(source.get("author")) or ""
+    raw_author = _clean(source.get("author")) or ""
+    if source.get("organisation") is True or _is_plain_organisation(raw_author):
+        return raw_author
     return ""
 
 
