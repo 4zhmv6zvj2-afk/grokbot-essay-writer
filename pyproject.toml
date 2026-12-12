@@ -23,6 +23,7 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 dependencies = [
   "mcp==2.3.0",
+  "pypdfium2==5.15.2",
   "python-docx==1.2.0",
 ]
 

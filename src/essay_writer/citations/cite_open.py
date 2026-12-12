@@ -16,11 +16,14 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import pypdfium2 as pdfium
 
 from essay_writer.research.sources import is_organisation_name
 from essay_writer.workspace.durable import replace_bytes, replace_text
@@ -762,7 +765,152 @@ def _paren_text(blob: bytes) -> str:
     return "\n".join(pieces)
 
 
-def _page_texts(data: bytes) -> list[str]:
+_LIGATURE_AND_CONTROL_TABLE = str.maketrans(
+    {
+        "\ufb00": "ff",
+        "\ufb01": "fi",
+        "\ufb02": "fl",
+        "\ufb03": "ffi",
+        "\ufb04": "ffl",
+        "\ufb05": "st",
+        "\ufb06": "st",
+        "\u00a0": " ",
+        "\u00ad": None,
+        "\ufeff": None,
+        "\ufffe": None,
+    }
+)
+_SPACING_DIACRITIC = re.compile(r"(?P<mark>[\u00a8\u02c6\u02da\u02dc])(?P<base>[A-Za-z])")
+_SPACING_TO_COMBINING = {
+    "\u00a8": "\u0308",
+    "\u02c6": "\u0302",
+    "\u02da": "\u030a",
+    "\u02dc": "\u0303",
+}
+
+
+def _combine_spacing_diacritic(match: re.Match[str]) -> str:
+    combining = _SPACING_TO_COMBINING[match.group("mark")]
+    composed = unicodedata.normalize("NFC", match.group("base") + combining)
+    return composed if len(composed) == 1 else match.group(0)
+
+
+def _normalize_page_text(text: str) -> str:
+    """Normalize extracted PDF page text without corrupting punctuation or quote checks."""
+    if not text:
+        return ""
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = cleaned.translate(_LIGATURE_AND_CONTROL_TABLE)
+    if any(mark in cleaned for mark in _SPACING_TO_COMBINING):
+        cleaned = _SPACING_DIACRITIC.sub(_combine_spacing_diacritic, cleaned)
+    return unicodedata.normalize("NFC", cleaned)
+
+
+def _stacked_text_object_lines(page: Any, textpage: Any) -> list[str] | None:
+    """Recover line breaks when separate text objects overprint on the same baseline."""
+    objs = list(page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_TEXT], textpage=textpage))
+    if len(objs) < 2 or len(objs) > 256:
+        return None
+    bounds = [obj.get_bounds() for obj in objs]
+    stacked = False
+    for prev, curr in zip(bounds, bounds[1:], strict=False):
+        same_baseline = abs(curr[1] - prev[1]) < 3.0 and abs(curr[3] - prev[3]) < 3.0
+        restarts_left = curr[0] < prev[2] - 1.0 and curr[0] <= prev[0] + 4.0
+        if same_baseline and restarts_left:
+            stacked = True
+            break
+    if not stacked:
+        return None
+    lines: list[str] = []
+    for obj in objs:
+        try:
+            piece = obj.extract().strip()
+        except pdfium.PdfiumError:
+            continue
+        if piece:
+            lines.append(piece)
+    return lines or None
+
+
+def _extract_page_text_pypdfium2(page: Any, textpage: Any) -> str:
+    raw = textpage.get_text_bounded()
+    if not raw and textpage.count_chars() > 0:
+        raw = textpage.get_text_range()
+    if raw and "\n" not in raw and "\r" not in raw:
+        stacked_lines = _stacked_text_object_lines(page, textpage)
+        if stacked_lines is not None:
+            return "\n".join(stacked_lines)
+    return raw
+
+
+def _extract_pages_pypdfium2(data: bytes) -> list[str] | None:
+    """Extract per-page text via pypdfium2, respecting page and character caps.
+
+    Returns ``None`` when pypdfium2 cannot open ``data`` (e.g. minimal synthetic
+    PDFs without an xref table), or ``[""]`` when a password-locked PDF cannot
+    be decrypted so raw ciphertext is never passed to the fallback stream parser.
+    """
+    if not data or not pdf_magic(data):
+        return None
+    try:
+        doc = pdfium.PdfDocument(data)
+    except pdfium.PdfiumError as exc:
+        if "password" in str(exc).casefold():
+            return [""]
+        return None
+    pages: list[str] = []
+    total_chars = 0
+    try:
+        page_count = min(len(doc), MAX_PDF_PAGES)
+        for index in range(page_count):
+            if total_chars >= MAX_DOC_TEXT_CHARS:
+                pages.append("")
+                continue
+            try:
+                page = doc[index]
+            except pdfium.PdfiumError:
+                pages.append("")
+                continue
+            try:
+                textpage = page.get_textpage()
+                try:
+                    raw = _extract_page_text_pypdfium2(page, textpage)
+                finally:
+                    textpage.close()
+            except pdfium.PdfiumError:
+                raw = ""
+            finally:
+                page.close()
+            page_text = _normalize_page_text(raw)
+            remaining_chars = MAX_DOC_TEXT_CHARS - total_chars
+            if len(page_text) > remaining_chars:
+                page_text = page_text[:remaining_chars]
+            total_chars += len(page_text)
+            pages.append(page_text)
+    except pdfium.PdfiumError:
+        return None
+    finally:
+        doc.close()
+    return pages
+
+
+def _looks_like_text_fallback(data: bytes, fallback_pages: list[str]) -> bool:
+    """True when fallback text came from unencrypted text streams, not binary noise."""
+    if not any(page.strip() for page in fallback_pages):
+        return False
+    if b"/Encrypt" in data:
+        return False
+    joined = "\n".join(fallback_pages)
+    visible = [ch for ch in joined if not ch.isspace()]
+    if not visible:
+        return False
+    printable = sum(1 for ch in visible if ch.isprintable())
+    if printable / len(visible) < 0.9:
+        return False
+    return b"BT" in data and (b"Tj" in data or b"TJ" in data)
+
+
+def _page_texts_fallback(data: bytes) -> list[str]:
     objects = _objects(data)
     budget = [MAX_DOC_STREAM_BYTES]
     content_text_cache: dict[int, str] = {}
@@ -803,7 +951,7 @@ def _page_texts(data: bytes) -> list[str]:
                     chunk = _paren_text(blob)
                     if chunk:
                         page_chunks.append(chunk)
-            page_text = "\n".join(page_chunks)
+            page_text = _normalize_page_text("\n".join(page_chunks))
             remaining_chars = MAX_DOC_TEXT_CHARS - total_chars
             if len(page_text) > remaining_chars:
                 page_text = page_text[:remaining_chars]
@@ -812,7 +960,19 @@ def _page_texts(data: bytes) -> list[str]:
         return pages
     streams = _streams(data, budget=budget)
     blob = b"\n".join(streams) if streams else data
-    return [_paren_text(blob)[:MAX_DOC_TEXT_CHARS]]
+    return [_normalize_page_text(_paren_text(blob))[:MAX_DOC_TEXT_CHARS]]
+
+
+def _page_texts(data: bytes) -> list[str]:
+    pages = _extract_pages_pypdfium2(data)
+    if pages is not None:
+        if any(page.strip() for page in pages):
+            return pages
+        fallback = _page_texts_fallback(data)
+        if _looks_like_text_fallback(data, fallback):
+            return fallback
+        return pages or [""]
+    return _page_texts_fallback(data)
 
 
 def _mask_gaps(data: bytes, gaps: list[dict[str, Any]]) -> bytes:
