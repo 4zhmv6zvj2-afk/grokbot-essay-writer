@@ -20,15 +20,29 @@ from pathlib import Path
 from typing import Any
 
 from essay_writer.research.sources import TOKEN_MIN, canonical_doi, same_source, token_overlap
+from essay_writer.stages.writing_basics import STAGE_ORDER
+from essay_writer.student_voice import say
 from essay_writer.workspace.confirm import refuse
+from essay_writer.workspace.durable import replace_text
+from essay_writer.workspace.fingerprint import file_sha256
 from essay_writer.workspace.known_paths import refuse_repo_write
-from essay_writer.workspace.paths import confine, sequence_write_error, work_dir, workspace_root
+from essay_writer.workspace.paths import (
+    confine,
+    sequence_dir,
+    sequence_write_error,
+    work_dir,
+    workspace_root,
+)
 from essay_writer.workspace.records import read_json, write_json
 
 RECORD = "roll-forward.json"
 REFERENCE = "reference"
 _CHOICES = frozenset({"keep", "drop", "replace"})
 _SLUG = re.compile(r"[^a-z0-9]+")
+_STAGE_ALIASES: dict[str, str] = {
+    "4a": "annotated-bibliography",
+    "4b": "critical-review",
+}
 
 
 def _slug(value: object) -> str:
@@ -138,35 +152,326 @@ def _park_finals(folder: Path) -> list[str]:
     return parked
 
 
-def _drop_parent_mac_record(folder: Path) -> None:
+def _drop_parent_mac_record(
+    folder: Path, *, keep_draft: bool = False, keep_stage7: bool = False
+) -> None:
     """The parent's computer paths name that sequence's copies, not the child's."""
     from essay_writer.install.first_run import MAC_DELIVERABLES_NAME
 
-    for target in (
-        folder / MAC_DELIVERABLES_NAME,
-        folder / "tracking" / "stage7.json",
-        folder / "draft.json",
-    ):
+    targets: list[Path] = [folder / MAC_DELIVERABLES_NAME]
+    if not keep_stage7:
+        targets.append(folder / "tracking" / "stage7.json")
+    if not keep_draft:
+        targets.append(folder / "draft.json")
+    for target in targets:
         if target.is_symlink() or target.is_file():
             target.unlink()
 
 
-def shape_cloned_child(folder: Path, essay_id: str) -> None:
+def shape_cloned_child(folder: Path, essay_id: str, *, start_stage: str = "1") -> None:
     """Park the old final and remember papers already on the copied sequence.
 
     Research in state.json is left as copied. PDFs are not moved. The
     marking table and the brief are outside this folder and are not written.
     The parent's record of Word and zip paths on the computer is not kept.
+    When start_stage carries forward past the draft or feedback steps,
+    draft.json and stage7.json stay on the child sequence as needed.
     """
+    start_idx = STAGE_ORDER.index(start_stage) if start_stage in STAGE_ORDER else 0
+    keep_draft = start_idx >= STAGE_ORDER.index("6")
+    keep_stage7 = start_idx >= STAGE_ORDER.index("8")
+    carried_past_bib = start_idx > STAGE_ORDER.index("annotated-bibliography")
     _park_finals(folder)
-    _drop_parent_mac_record(folder)
+    _drop_parent_mac_record(folder, keep_draft=keep_draft, keep_stage7=keep_stage7)
     papers = _papers_on_folder(folder)
     if not papers:
         return
+    if carried_past_bib:
+        for paper in papers:
+            paper["choice"] = "keep"
     record = _read_record(folder) or {}
     record["essay_id"] = essay_id
     record["papers"] = papers
     _write_record(folder, record)
+
+
+def normalize_start_stage(raw: object) -> tuple[str | None, dict[str, Any] | None]:
+    """Validate optional start_stage; None resolves to stage '1'."""
+    if raw is None:
+        return "1", None
+    if not isinstance(raw, str) or not raw.strip():
+        return None, refuse(
+            "version",
+            "Send a starting step from 1 to 10, including annotated-bibliography and critical-review.",
+            next="Choose Step 1 or an available step from this version.",
+        )
+    token = raw.strip()
+    lowered = token.casefold().replace(" ", "-")
+    candidate = _STAGE_ALIASES.get(lowered, lowered if lowered in STAGE_ORDER else token)
+    if candidate not in STAGE_ORDER:
+        return None, refuse(
+            "version",
+            "Send a starting step from 1 to 10, including annotated-bibliography and critical-review.",
+            next="Choose Step 1 or an available step from this version.",
+        )
+    return candidate, None
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    if not path.is_file() or path.is_symlink():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def parent_stage9_carry_ready(parent_id: str, parent_folder: Path) -> tuple[bool, str]:
+    """True when parent has a verified, unchanged Stage 9 review pass on its Word file."""
+    from essay_writer.word.review import stored_review_word_hashes, submit_pass_unlocked
+
+    word_path = parent_folder / "output" / f"{parent_id}.docx"
+    if not word_path.is_file() or word_path.is_symlink():
+        return False, ""
+    unlocked = submit_pass_unlocked(parent_id)
+    if unlocked.get("unlocked") is not True:
+        return False, ""
+    word_sha = file_sha256(word_path)
+    if word_sha not in stored_review_word_hashes(parent_folder):
+        return False, ""
+    return True, word_sha
+
+
+def _start_stage_options(
+    child_id: str,
+    available: list[str],
+    recommended: str,
+    genre: str | None,
+) -> tuple[list[dict[str, Any]], str]:
+    from essay_writer.stages.stage_llm import stage_title
+
+    step1_label = stage_title("1", genre)
+    rec_label = stage_title(recommended, genre)
+    options: list[dict[str, Any]] = [
+        {
+            "choice": "start_from_step_1",
+            "stage": "1",
+            "label": f"Start from Step 1 ({step1_label})",
+        },
+        {
+            "choice": "start_from_recommended",
+            "stage": recommended,
+            "label": f"Start from the recommended step ({rec_label})",
+        },
+        {
+            "choice": "pick_another_step",
+            "stages": [{"stage": stage, "label": stage_title(stage, genre)} for stage in available],
+            "label": "Pick another available step",
+        },
+    ]
+    if len(available) <= 1:
+        summary = say(f"This starts {child_id} from Step 1 ({step1_label}).")
+    else:
+        summary = say(
+            f"You can start {child_id} from Step 1 ({step1_label}), "
+            f"start from the recommended step ({rec_label}), "
+            "or pick another available step."
+        )
+    return options, summary
+
+
+def inspect_parent_start_options(
+    module: str,
+    parent_number: int | None,
+    *,
+    child_id: str,
+) -> dict[str, Any]:
+    """Inspect a parent sequence read-only to compute available and recommended start stages."""
+    from essay_writer.stages.stage_llm import brief_genre
+
+    genre = (
+        brief_genre(f"{module}-{parent_number}")
+        if parent_number is not None
+        else brief_genre(module)
+    )
+    if parent_number is None:
+        fresh_available = ["1"]
+        recommended = "1"
+        options, summary = _start_stage_options(child_id, fresh_available, recommended, genre)
+        return {
+            "available_start_stages": fresh_available,
+            "recommended_start_stage": recommended,
+            "start_stage_options": options,
+            "start_stage_summary": summary,
+            "parent_saved": [],
+            "stage9_unlocked": False,
+        }
+
+    parent_id = f"{module}-{parent_number}"
+    parent_folder = sequence_dir(module, parent_number)
+    pointer = _read_json_dict(parent_folder / "tracking" / "stage.json")
+    raw_saved = pointer.get("saved")
+    parent_saved_list = (
+        [item for item in raw_saved if isinstance(item, str) and item in STAGE_ORDER]
+        if isinstance(raw_saved, list)
+        else []
+    )
+    parent_saved_set = set(parent_saved_list)
+
+    state = _read_json_dict(parent_folder / "state.json")
+    raw_research = state.get("research")
+    research: dict[str, Any] = raw_research if isinstance(raw_research, dict) else {}
+    raw_eqr = state.get("eqr")
+    eqr: dict[str, Any] = raw_eqr if isinstance(raw_eqr, dict) else {}
+    raw_eqr6 = eqr.get("6")
+    eqr6: dict[str, Any] = raw_eqr6 if isinstance(raw_eqr6, dict) else {}
+
+    has_summary = bool(
+        research.get("summary")
+        or research.get("full")
+        or (parent_folder / "sources.json").is_file()
+        or (parent_folder / "download-run.json").is_file()
+        or (parent_folder / "tracking" / "annotated-bibliography.md").is_file()
+    )
+    has_full = bool(
+        research.get("full")
+        or research.get("summary")
+        or (parent_folder / "sources.json").is_file()
+        or (parent_folder / "tracking" / "critical-review.md").is_file()
+    )
+    has_draft = (parent_folder / "draft.json").is_file() or (
+        parent_folder / "tracking" / "5.md"
+    ).is_file()
+    word_path = parent_folder / "output" / f"{parent_id}.docx"
+    has_word = word_path.is_file() and not word_path.is_symlink()
+    has_stage7 = (parent_folder / "tracking" / "stage7.json").is_file() or (
+        parent_folder / "tracking" / "7.md"
+    ).is_file()
+    stage6_failed = eqr6.get("verdict") == "FAIL"
+    stage9_unlocked, _word_sha = parent_stage9_carry_ready(parent_id, parent_folder)
+
+    available: list[str] = ["1"]
+    for idx in range(1, len(STAGE_ORDER)):
+        stage = STAGE_ORDER[idx]
+        if not all(prev in parent_saved_set for prev in STAGE_ORDER[:idx]):
+            break
+        if stage == "critical-review" and not has_summary:
+            break
+        if stage == "5" and not has_full:
+            break
+        if stage == "6" and not (has_draft or has_word):
+            break
+        if stage == "7" and (stage6_failed or not (has_draft or has_word)):
+            break
+        if stage == "8" and (
+            stage6_failed or not (has_draft or has_word) or not (has_stage7 or has_word)
+        ):
+            break
+        if stage == "9" and (stage6_failed or not has_word):
+            break
+        if stage == "10" and not stage9_unlocked:
+            break
+        available.append(stage)
+
+    recommended = _compute_recommended_stage(
+        parent_folder=parent_folder,
+        available=available,
+        parent_saved_set=parent_saved_set,
+        stage6_failed=stage6_failed,
+        stage9_unlocked=stage9_unlocked,
+    )
+    options, summary = _start_stage_options(child_id, available, recommended, genre)
+    return {
+        "available_start_stages": available,
+        "recommended_start_stage": recommended,
+        "start_stage_options": options,
+        "start_stage_summary": summary,
+        "parent_saved": parent_saved_list,
+        "stage9_unlocked": stage9_unlocked,
+    }
+
+
+def _compute_recommended_stage(
+    *,
+    parent_folder: Path,
+    available: list[str],
+    parent_saved_set: set[str],
+    stage6_failed: bool,
+    stage9_unlocked: bool,
+) -> str:
+    """Earliest stage needing attention or resumption on a rolled-forward child."""
+    if not parent_saved_set or len(available) <= 1:
+        return "1"
+
+    roll = _read_record(parent_folder)
+    if isinstance(roll, dict):
+        papers = [item for item in roll.get("papers") or [] if isinstance(item, dict)]
+        if papers:
+            has_undecided = any(item.get("choice") not in _CHOICES for item in papers)
+            has_replaced = any(item.get("choice") == "replace" for item in papers)
+            has_dropped = any(item.get("choice") == "drop" for item in papers)
+            kept = [item for item in papers if item.get("choice") == "keep"]
+            missing_note = any(
+                not _has_critical_note_in_folder(parent_folder, item) for item in kept
+            )
+            if has_undecided and "annotated-bibliography" in available:
+                return "annotated-bibliography"
+            if (has_replaced or (kept and missing_note)) and "critical-review" in available:
+                return "critical-review"
+            if has_dropped:
+                if "5" in available:
+                    return "5"
+                if "critical-review" in available:
+                    return "critical-review"
+
+    if stage6_failed and "6" in available:
+        return "6"
+    if "9" in parent_saved_set and not stage9_unlocked and "9" in available:
+        return "9"
+
+    for stage in available:
+        if stage not in parent_saved_set:
+            return stage
+    return available[-1]
+
+
+def apply_cloned_start_stage(
+    folder: Path,
+    module: str,
+    child: int,
+    start_stage: str,
+    *,
+    kept_notes: dict[str, str],
+    review_drafts: dict[str, str] | None = None,
+) -> None:
+    """Carry forward earlier stage notes and open the child pointer at start_stage."""
+    from essay_writer.stages.stage_llm import POINTER_FILE, tracking_file
+    from essay_writer.stages.stage_state import blank_pointer
+
+    start_idx = STAGE_ORDER.index(start_stage)
+    carried = list(STAGE_ORDER[:start_idx])
+    for rel, text in kept_notes.items():
+        replace_text(folder / rel, text, mkdir=True)
+    files_map: dict[str, object] = {}
+    for stage in carried:
+        stage_rel = tracking_file(stage)
+        if isinstance(stage_rel, str) and (folder / stage_rel).is_file():
+            files_map[stage] = f"Essay-writer/{module}/versions/{child}/{stage_rel}"
+    pointer = blank_pointer()
+    pointer["current"] = start_stage
+    pointer["saved"] = carried
+    pointer["files"] = files_map
+    pointer["closed"] = False
+    replace_text(
+        folder / POINTER_FILE,
+        json.dumps(pointer, indent=2, ensure_ascii=False) + "\n",
+        mkdir=True,
+    )
+    if review_drafts:
+        review_dir = folder / ".drafts" / "essay_review"
+        for name, text in review_drafts.items():
+            replace_text(review_dir / name, text, mkdir=True)
 
 
 def _same_paper(left: dict[str, Any], right: dict[str, Any]) -> bool:
@@ -438,14 +743,8 @@ def keepers(essay_id: str) -> list[dict[str, Any]]:
 _CRITICAL_MARKER = re.compile(r"(?im)^\s*critical note\b")
 
 
-def has_critical_note(essay_id: str, paper: dict[str, Any]) -> bool:
-    """True when a review markdown has a Critical note marker and names this paper.
-
-    A non-empty file that only names the paper does not count. The marker is
-    the structural line. The model name on that line is not required.
-    """
-
-    folder = work_dir(essay_id) / "output" / "reviews"
+def _has_critical_note_in_folder(root: Path, paper: dict[str, Any]) -> bool:
+    folder = root / "output" / "reviews"
     if not folder.is_dir():
         return False
     tokens: list[str] = []
@@ -468,6 +767,16 @@ def has_critical_note(essay_id: str, paper: dict[str, Any]) -> bool:
         if any(slug and (slug == name or slug in name) for slug in slugs):
             return True
     return False
+
+
+def has_critical_note(essay_id: str, paper: dict[str, Any]) -> bool:
+    """True when a review markdown has a Critical note marker and names this paper.
+
+    A non-empty file that only names the paper does not count. The marker is
+    the structural line. The model name on that line is not required.
+    """
+
+    return _has_critical_note_in_folder(work_dir(essay_id), paper)
 
 
 def four_b_action(essay_id: str) -> str | None:

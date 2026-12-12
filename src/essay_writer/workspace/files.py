@@ -1,24 +1,42 @@
-"""List and read one essay's uploads and brief. No cross-essay reads."""
+"""List and read one essay's uploads and brief, or render one PDF page photo. No cross-essay reads."""
 
 from __future__ import annotations
 
+import json
+import re
+import struct
+import zlib
+from pathlib import Path
 from typing import Any
 
 from essay_writer.citations.not_in_sources import cached_pdf_text_path, read_gathered_text
 from essay_writer.workspace.confirm import refuse
+from essay_writer.workspace.durable import replace_bytes, replace_text
 from essay_writer.workspace.fingerprint import file_sha256
+from essay_writer.workspace.known_paths import guard_write_door, research_file
 from essay_writer.workspace.paths import (
     BRIEF_NAMES,
     confine,
     essay_dir,
+    kb1_module_dir,
+    module_code,
     relative,
     sequence_number,
     target_error,
     uploads_dir,
+    work_dir,
 )
 
 READ_CHAR_CAP = 200_000
 _EXCLUDED_FILES = frozenset({"setup.json", "setup.secrets.json"})
+DEFAULT_PAGE_IMAGE_DPI = 150
+MIN_PAGE_IMAGE_DPI = 72
+MAX_PAGE_IMAGE_DPI = 300
+MAX_PAGE_IMAGE_SIDE = 5000
+MAX_PAGE_IMAGE_PIXELS = 20_000_000
+MAX_PAGE_IMAGE_PDF_BYTES = 100 * 1024 * 1024
+_WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:")
+_SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def _files(folder) -> list[dict[str, Any]]:
@@ -54,17 +72,391 @@ def material_locators(essay_id: str) -> list[str]:
     return locators
 
 
+def _has_symlink_component(raw_target: Path, root: Path) -> bool:
+    """True if root or any path segment between root and raw_target is a symlink."""
+    try:
+        rel_parts = raw_target.relative_to(root).parts
+    except ValueError:
+        return True
+    cur = root
+    if cur.is_symlink():
+        return True
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _resolve_page_image_locator(
+    essay_id: str,
+    locator: object,
+) -> tuple[Path | None, str, dict[str, object] | None]:
+    """Confine a page_image locator strictly inside this essay's upload/source roots."""
+    if not isinstance(locator, str) or not locator.strip():
+        return (
+            None,
+            "",
+            refuse(
+                "files",
+                "Send the PDF locator to render a page photo.",
+                next="Name a PDF file from this essay.",
+            ),
+        )
+    raw = locator.strip().replace("\\", "/")
+    if "\x00" in raw:
+        return None, "", refuse("files", "That PDF locator is not a valid file path.")
+    if raw.startswith("/") or raw.startswith("~") or _WINDOWS_DRIVE.match(raw):
+        return (
+            None,
+            "",
+            refuse(
+                "cross-essay",
+                "Absolute paths are not allowed. Use a PDF locator inside this essay.",
+                next="Name a PDF file from this essay.",
+            ),
+        )
+    parts = [part for part in raw.split("/") if part not in ("", ".")]
+    if not parts or any(part == ".." for part in parts):
+        return (
+            None,
+            "",
+            refuse(
+                "cross-essay",
+                "That file path leaves this essay folder.",
+                next="Name a PDF file from this essay.",
+            ),
+        )
+    if any(part.startswith(".") for part in parts):
+        return None, "", refuse("files", "Hidden file paths are not allowed.")
+
+    lowered = raw.casefold()
+    if "samples-study" in lowered or lowered.startswith("docs/"):
+        return None, "", refuse("files", "That file is not in this essay.")
+
+    mod = module_code(essay_id)
+    base: Path
+    rel_inside: str
+    if parts[0] == "uploads":
+        if len(parts) < 3:
+            return None, "", refuse("files", "That PDF is not in this essay.")
+        if parts[1] != mod:
+            return None, "", refuse("cross-essay", "That file belongs to a different essay.")
+        base = uploads_dir(essay_id)
+        rel_inside = "/".join(parts[2:])
+    elif parts[0] == "kb1":
+        if len(parts) < 3:
+            return None, "", refuse("files", "That PDF is not in this essay.")
+        if parts[1] != mod:
+            return None, "", refuse("cross-essay", "That file belongs to a different essay.")
+        base = kb1_module_dir(essay_id)
+        rel_inside = "/".join(parts[2:])
+    elif parts[0] == "Essay-writer":
+        if len(parts) < 4:
+            return None, "", refuse("files", "That PDF is not in this essay.")
+        if parts[1] != mod:
+            return None, "", refuse("cross-essay", "That file belongs to a different essay.")
+        if parts[2] == "kb1":
+            base = essay_dir(essay_id) / "kb1"
+            rel_inside = "/".join(parts[3:])
+        elif (
+            parts[2] == "versions"
+            and len(parts) >= 5
+            and sequence_number(essay_id) is not None
+            and parts[3] == str(sequence_number(essay_id))
+        ):
+            base = work_dir(essay_id)
+            rel_inside = "/".join(parts[4:])
+        else:
+            return None, "", refuse("cross-essay", "That file is not in this essay.")
+    else:
+        base = uploads_dir(essay_id)
+        rel_inside = "/".join(parts)
+
+    raw_candidate = base.joinpath(*rel_inside.split("/"))
+    if _has_symlink_component(raw_candidate, base):
+        return None, "", refuse("files", "That file is not in this essay.")
+    try:
+        target = confine(base, rel_inside)
+    except ValueError as exc:
+        return None, "", refuse("cross-essay" if "escape" in str(exc) else "files", str(exc))
+    if target.is_symlink() or target.name.casefold() in _EXCLUDED_FILES:
+        return None, "", refuse("files", "That file is not in this essay.")
+    if not target.is_file():
+        return (
+            None,
+            "",
+            refuse(
+                "files",
+                "That PDF is not in this essay.",
+                next="Name a PDF file that is listed for this essay.",
+            ),
+        )
+    if research_file(essay_id, str(target)) is None:
+        return (
+            None,
+            "",
+            refuse(
+                "invented",
+                "Do not invent a student folder path.",
+                next="Name a PDF file that is listed for this essay.",
+            ),
+        )
+    if target.suffix.lower() != ".pdf":
+        return (
+            None,
+            "",
+            refuse(
+                "files",
+                "Only PDF files can be turned into a page photo.",
+                next="Choose a PDF file from this essay.",
+            ),
+        )
+    stem_source = Path(rel_inside).with_suffix("").as_posix()
+    safe_stem = _SAFE_STEM_RE.sub("-", stem_source).strip(".-") or "document"
+    return target, safe_stem, None
+
+
+def _encode_png(width: int, height: int, raw: bytes, stride: int, mode: str) -> bytes:
+    """Encode a rendered PDF bitmap to PNG using only Python stdlib."""
+    if mode == "RGB":
+        color_type = 2
+        row_bytes = width * 3
+        scanlines = bytearray()
+        for row in range(height):
+            offset = row * stride
+            scanlines.append(0)
+            scanlines.extend(raw[offset : offset + row_bytes])
+    elif mode == "RGBA":
+        color_type = 6
+        row_bytes = width * 4
+        scanlines = bytearray()
+        for row in range(height):
+            offset = row * stride
+            scanlines.append(0)
+            scanlines.extend(raw[offset : offset + row_bytes])
+    elif mode == "RGBX":
+        color_type = 2
+        scanlines = bytearray()
+        for row in range(height):
+            offset = row * stride
+            scanlines.append(0)
+            line = raw[offset : offset + width * 4]
+            for col in range(0, width * 4, 4):
+                scanlines.extend(line[col : col + 3])
+    elif mode == "L":
+        color_type = 0
+        scanlines = bytearray()
+        for row in range(height):
+            offset = row * stride
+            scanlines.append(0)
+            scanlines.extend(raw[offset : offset + width])
+    else:
+        raise ValueError(f"Unsupported rendered bitmap mode: {mode}")
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
+    idat = zlib.compress(bytes(scanlines), level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    )
+
+
+def _render_pdf_page_image(
+    essay_id: str,
+    locator: object,
+    page: object,
+    dpi: object,
+) -> dict[str, object]:
+    """Render one requested PDF page to a cached PNG under work_dir(essay_id)/page-images/."""
+    target, safe_stem, loc_error = _resolve_page_image_locator(essay_id, locator)
+    if loc_error is not None or target is None:
+        return loc_error or refuse("files", "That PDF is not in this essay.")
+
+    if page is None or isinstance(page, bool) or not isinstance(page, int):
+        return refuse(
+            "files",
+            "Send a page number starting at 1.",
+            next="Choose a whole-number page from 1 up to the end of the PDF.",
+        )
+
+    if dpi is None:
+        resolved_dpi = DEFAULT_PAGE_IMAGE_DPI
+    elif isinstance(dpi, bool) or not isinstance(dpi, int):
+        return refuse(
+            "files",
+            f"dpi must be a whole number between {MIN_PAGE_IMAGE_DPI} and {MAX_PAGE_IMAGE_DPI}.",
+        )
+    elif dpi < MIN_PAGE_IMAGE_DPI or dpi > MAX_PAGE_IMAGE_DPI:
+        return refuse(
+            "files",
+            f"dpi must be between {MIN_PAGE_IMAGE_DPI} and {MAX_PAGE_IMAGE_DPI}.",
+            next=f"Choose a dpi between {MIN_PAGE_IMAGE_DPI} and {MAX_PAGE_IMAGE_DPI}, or omit dpi to use {DEFAULT_PAGE_IMAGE_DPI}.",
+        )
+    else:
+        resolved_dpi = dpi
+
+    out_dir = work_dir(essay_id) / "page-images"
+    blocked = guard_write_door(out_dir)
+    if blocked:
+        return blocked
+
+    try:
+        st = target.stat()
+    except OSError:
+        return refuse("files", "I could not read that PDF file.")
+    if st.st_size > MAX_PAGE_IMAGE_PDF_BYTES:
+        return refuse("files", "That PDF is too large to render as a page photo.")
+
+    source_locator = relative(target)
+    png_path = out_dir / f"{safe_stem}-p{page}.png"
+    meta_path = out_dir / f".{safe_stem}-p{page}.meta.json"
+
+    if (
+        page >= 1
+        and png_path.is_file()
+        and not png_path.is_symlink()
+        and meta_path.is_file()
+        and not meta_path.is_symlink()
+    ):
+        try:
+            stored = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            stored = None
+        if (
+            isinstance(stored, dict)
+            and stored.get("source") == source_locator
+            and stored.get("mtime_ns") == st.st_mtime_ns
+            and stored.get("size") == st.st_size
+            and stored.get("page") == page
+            and stored.get("dpi") == resolved_dpi
+            and isinstance(stored.get("page_count"), int)
+            and isinstance(stored.get("width"), int)
+            and isinstance(stored.get("height"), int)
+            and 1 <= page <= stored["page_count"]
+        ):
+            return {
+                "ok": True,
+                "essay_id": essay_id,
+                "read_only": True,
+                "locator": source_locator,
+                "page": page,
+                "page_count": stored["page_count"],
+                "dpi": resolved_dpi,
+                "width": stored["width"],
+                "height": stored["height"],
+                "image_path": relative(png_path),
+                "cached": True,
+            }
+
+    import pypdfium2 as pdfium
+
+    try:
+        data = target.read_bytes()
+    except OSError:
+        return refuse("files", "I could not read that PDF file.")
+
+    doc = None
+    try:
+        doc = pdfium.PdfDocument(data)
+        page_count = len(doc)
+        if page_count < 1:
+            return refuse("files", "That PDF has no pages to render.")
+        if page < 1 or page > page_count:
+            plural = "page" if page_count == 1 else "pages"
+            return refuse(
+                "files",
+                f"Page {page} is out of range. This PDF has {page_count} {plural}.",
+                page_count=page_count,
+                next=f"Choose a page from 1 to {page_count}.",
+            )
+        pdf_page = doc[page - 1]
+        try:
+            pt_w, pt_h = pdf_page.get_size()
+            if pt_w <= 0 or pt_h <= 0:
+                return refuse("files", "That PDF page could not be rendered.")
+            scale = resolved_dpi / 72.0
+            est_w = pt_w * scale
+            est_h = pt_h * scale
+            if est_w > MAX_PAGE_IMAGE_SIDE or est_h > MAX_PAGE_IMAGE_SIDE:
+                scale *= min(MAX_PAGE_IMAGE_SIDE / est_w, MAX_PAGE_IMAGE_SIDE / est_h)
+                est_w = pt_w * scale
+                est_h = pt_h * scale
+            if est_w * est_h > MAX_PAGE_IMAGE_PIXELS:
+                scale *= (MAX_PAGE_IMAGE_PIXELS / (est_w * est_h)) ** 0.5
+            bitmap = pdf_page.render(scale=scale, rev_byteorder=True)
+            try:
+                width = int(bitmap.width)
+                height = int(bitmap.height)
+                stride = int(bitmap.stride)
+                mode = str(bitmap.mode)
+                raw = bytes(bitmap.buffer)
+            finally:
+                bitmap.close()
+        finally:
+            pdf_page.close()
+    except Exception:
+        return refuse("files", "I could not open that PDF to render a page photo.")
+    finally:
+        if doc is not None:
+            doc.close()
+
+    try:
+        png_bytes = _encode_png(width, height, raw, stride, mode)
+    except ValueError:
+        return refuse("files", "I could not encode that PDF page as a PNG photo.")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    replace_bytes(png_path, png_bytes)
+    meta = {
+        "source": source_locator,
+        "mtime_ns": st.st_mtime_ns,
+        "size": st.st_size,
+        "page": page,
+        "dpi": resolved_dpi,
+        "page_count": page_count,
+        "width": width,
+        "height": height,
+    }
+    replace_text(meta_path, json.dumps(meta, sort_keys=True) + "\n", mkdir=True)
+    return {
+        "ok": True,
+        "essay_id": essay_id,
+        "read_only": True,
+        "locator": source_locator,
+        "page": page,
+        "page_count": page_count,
+        "dpi": resolved_dpi,
+        "width": width,
+        "height": height,
+        "image_path": relative(png_path),
+        "cached": False,
+    }
+
+
 def essay_originals(
     essay_id: str,
     action: str = "list",
     name: str | None = None,
     kind: str = "upload",
+    locator: str | None = None,
+    page: int | None = None,
+    dpi: int | None = None,
 ) -> dict[str, object]:
     error = target_error(essay_id)
     if error:
         return refuse("essay-id", error)
-    if action not in {"list", "read"}:
-        return refuse("files", "action must be list or read", next="Send action as list or read.")
+    if action not in {"list", "read", "page_image"}:
+        return refuse(
+            "files",
+            "action must be list, read, or page_image",
+            next="Send action as list, read, or page_image.",
+        )
+    if action == "page_image":
+        return _render_pdf_page_image(essay_id, locator, page, dpi)
     if kind not in {"upload", "brief"}:
         return refuse("files", "kind must be upload or brief")
     if action == "list":
