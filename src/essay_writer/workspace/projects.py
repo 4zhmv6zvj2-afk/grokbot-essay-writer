@@ -26,10 +26,12 @@ import shutil
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from essay_writer.stages.writing_basics import STAGE_ORDER
 from essay_writer.student_voice import say, speak
 from essay_writer.word import docx_primitives
 from essay_writer.word.word import WORD_TITLE_LIMIT, WORD_TITLE_SPARE, save_docx
 from essay_writer.workspace.confirm import (
+    NO_MATCHING_DRAFT,
     PREVIEW,
     SAVE,
     confirm_ready,
@@ -42,7 +44,13 @@ from essay_writer.workspace.confirm import (
 from essay_writer.workspace.durable import replace_text
 from essay_writer.workspace.fingerprint import digest, file_sha256
 from essay_writer.workspace.known_paths import guard_write_door, repo_save_refused
-from essay_writer.workspace.new_version import shape_cloned_child
+from essay_writer.workspace.new_version import (
+    apply_cloned_start_stage,
+    inspect_parent_start_options,
+    normalize_start_stage,
+    parent_stage9_carry_ready,
+    shape_cloned_child,
+)
 from essay_writer.workspace.paths import (
     ESSAY_ID,
     essay_dir,
@@ -1455,13 +1463,25 @@ class SequenceCloneError(Exception):
     """The clone did not finish. No new sequence folder was kept."""
 
 
+class StartStageGateError(Exception):
+    """Requested start_stage cannot carry forward because a gate or file changed."""
+
+
 def _discard_tree(path: Path) -> None:
     if path.exists():
         shutil.rmtree(path)
 
 
 def _write_cloned_state(
-    folder: Path, module: str, child: int, old: str, new: str, reason: str
+    folder: Path,
+    module: str,
+    child: int,
+    old: str,
+    new: str,
+    reason: str,
+    *,
+    start_stage: str = "1",
+    carried_eqr: dict[str, Any] | None = None,
 ) -> None:
     path = folder / "state.json"
     base = empty_sequence_state(module, child, parent=old, reason=reason)
@@ -1477,12 +1497,121 @@ def _write_cloned_state(
     base["sequence_id"] = new
     base["branched_from"] = old
     base["branch_reason"] = reason
-    base.pop("eqr", None)
-    base.pop("validations", None)
+    start_idx = STAGE_ORDER.index(start_stage) if start_stage in STAGE_ORDER else 0
+    if start_idx < STAGE_ORDER.index("6"):
+        base.pop("validations", None)
+    if carried_eqr:
+        base["eqr"] = carried_eqr
+    else:
+        base.pop("eqr", None)
     replace_text(path, json.dumps(base, indent=2, ensure_ascii=False) + "\n")
 
 
-def clone_sequence(module: str, parent: int, child: int, *, reason: str) -> None:
+def _snapshot_carried_notes(folder: Path, start_stage: str) -> dict[str, str]:
+    from essay_writer.stages.stage_llm import tracking_file
+
+    start_idx = STAGE_ORDER.index(start_stage)
+    notes: dict[str, str] = {}
+    for stage in STAGE_ORDER[:start_idx]:
+        rel = tracking_file(stage)
+        if not isinstance(rel, str):
+            continue
+        path = folder / rel
+        if path.is_file() and not path.is_symlink():
+            try:
+                notes[rel] = path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+    return notes
+
+
+def _snapshot_review_drafts(folder: Path) -> dict[str, str]:
+    review_dir = folder / ".drafts" / "essay_review"
+    if not review_dir.is_dir():
+        return {}
+    drafts: dict[str, str] = {}
+    for path in sorted(review_dir.glob("*.json")):
+        if not path.is_file() or path.is_symlink() or path.name.endswith(".tmp"):
+            continue
+        try:
+            drafts[path.name] = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+    return drafts
+
+
+def _extract_carried_eqr(
+    staging: Path,
+    new: str,
+    *,
+    start_stage: str,
+    parent_stage6_passed: bool,
+    parent_stage9_word_sha: str,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Build carried-forward review records without weakening Stage 6 or Stage 9/10 gates."""
+    from essay_writer.word.review import essay_record_fingerprint
+
+    carried: dict[str, Any] = {}
+    review_drafts: dict[str, str] = {}
+    start_idx = STAGE_ORDER.index(start_stage)
+    state_path = staging / "state.json"
+    raw_state: dict[str, Any] = {}
+    if state_path.is_file():
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw_state = loaded
+        except (OSError, json.JSONDecodeError):
+            raw_state = {}
+    raw_eqr_val = raw_state.get("eqr")
+    raw_eqr: dict[str, Any] = raw_eqr_val if isinstance(raw_eqr_val, dict) else {}
+    child_word = staging / "output" / f"{new}.docx"
+    child_word_sha = file_sha256(child_word) if child_word.is_file() else ""
+
+    if start_idx >= STAGE_ORDER.index("7") and parent_stage6_passed:
+        rec6 = raw_eqr.get("6")
+        if (
+            isinstance(rec6, dict)
+            and rec6.get("seat") == "reviewer"
+            and rec6.get("verdict") == "PASS"
+        ):
+            if rec6.get("word_opened") is not True or (
+                child_word_sha and rec6.get("submit_sha256") == child_word_sha
+            ):
+                carried["6"] = dict(rec6)
+
+    if start_stage == "10":
+        rec9 = raw_eqr.get("9")
+        if (
+            not parent_stage9_word_sha
+            or not child_word_sha
+            or child_word_sha != parent_stage9_word_sha
+            or not isinstance(rec9, dict)
+            or rec9.get("seat") != "reviewer"
+            or rec9.get("verdict") != "PASS"
+        ):
+            raise StartStageGateError(
+                "The Word file changed when copied to the new version, "
+                "so the independent review must run again before Finish the Word file."
+            )
+        entry9 = dict(rec9)
+        entry9["submit_sha256"] = child_word_sha
+        if isinstance(entry9.get("record_sha256"), str) and entry9["record_sha256"]:
+            entry9["record_sha256"] = essay_record_fingerprint(staging)
+        carried["9"] = entry9
+        review_drafts = _snapshot_review_drafts(staging)
+
+    return carried, review_drafts
+
+
+def clone_sequence(
+    module: str,
+    parent: int,
+    child: int,
+    *,
+    reason: str,
+    start_stage: str = "1",
+) -> None:
     """Copy a sequence, then publish it with one rename.
 
     A failure deletes the staging copy. The numbered folder is created only
@@ -1490,8 +1619,10 @@ def clone_sequence(module: str, parent: int, child: int, *, reason: str) -> None
     complete, so a partial clone cannot become the latest sequence.
     The parent copy takes the stage lock after any torn commit is finished,
     so the child does not publish a new note with an old progress record.
-    The copied progress record is replaced before publish for an open parent and a
-    closed parent. Stage notes are cleared with it. The child is stage 1.
+    When start_stage is '1' (default), the copied progress record is replaced
+    before publish and stage notes are cleared so the child starts on stage 1.
+    When start_stage is later than '1', completed earlier stages are carried
+    forward cleanly while keeping review and citation gates intact.
     """
     source = sequence_dir(module, parent)
     target = sequence_dir(module, child)
@@ -1514,14 +1645,31 @@ def clone_sequence(module: str, parent: int, child: int, *, reason: str) -> None
         _discard_tree(staging)
         _discard_tree(kb1_staging)
         target.parent.mkdir(parents=True, exist_ok=True)
+        old = sequence_id(module, parent)
+        new = sequence_id(module, child)
+
+        parent_stage6_passed = False
+        parent_stage9_word_sha = ""
+        if start_stage != "1":
+            start_idx = STAGE_ORDER.index(start_stage)
+            if start_idx >= STAGE_ORDER.index("7"):
+                from essay_writer.word.review import eqr_verdict
+
+                parent_stage6_passed = eqr_verdict(old, "6") == "PASS"
+            if start_stage == "10":
+                ready9, word_sha9 = parent_stage9_carry_ready(old, source)
+                if not ready9:
+                    raise StartStageGateError(
+                        "Finish the independent review on the unchanged Word file "
+                        "before starting at Finish the Word file."
+                    )
+                parent_stage9_word_sha = word_sha9
 
         if source.is_dir():
-            with stage_lock(sequence_id(module, parent)):
+            with stage_lock(old):
                 shutil.copytree(source, staging)
         else:
             staging.mkdir(parents=True)
-        old = sequence_id(module, parent)
-        new = sequence_id(module, child)
         _rewrite_tree(staging, old, new)
         _rewrite_tree(staging, f"versions/{parent}", f"versions/{child}")
         copy_kb1 = kb1_source.is_dir() and not kb1_target.exists()
@@ -1529,28 +1677,52 @@ def clone_sequence(module: str, parent: int, child: int, *, reason: str) -> None
             kb1_target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(kb1_source, kb1_staging)
             _rewrite_tree(kb1_staging, old, new)
-        _write_cloned_state(staging, module, child, old, new, reason)
+
+        kept_notes: dict[str, str] = {}
+        carried_eqr: dict[str, Any] = {}
+        review_drafts: dict[str, str] = {}
+        if start_stage != "1":
+            kept_notes = _snapshot_carried_notes(staging, start_stage)
+            carried_eqr, review_drafts = _extract_carried_eqr(
+                staging,
+                new,
+                start_stage=start_stage,
+                parent_stage6_passed=parent_stage6_passed,
+                parent_stage9_word_sha=parent_stage9_word_sha,
+            )
+
+        _write_cloned_state(
+            staging,
+            module,
+            child,
+            old,
+            new,
+            reason,
+            start_stage=start_stage,
+            carried_eqr=carried_eqr or None,
+        )
         from essay_writer.chat_rules import snapshot_inherited_locks
 
         snapshot_inherited_locks(staging, old)
         init_cloned_sequence_pointer(staging)
+        if start_stage != "1":
+            apply_cloned_start_stage(
+                staging,
+                module,
+                child,
+                start_stage,
+                kept_notes=kept_notes,
+                review_drafts=review_drafts or None,
+            )
         rebind_cloned_confirms(staging, new)
-        shape_cloned_child(staging, new)
+        shape_cloned_child(staging, new, start_stage=start_stage)
         os.replace(staging, target)
         published = True
         if copy_kb1:
             os.replace(kb1_staging, kb1_target)
             kb1_published = True
         write_last_saved(module, child)
-    except DamagedStageCommit:
-        _discard_tree(staging)
-        _discard_tree(kb1_staging)
-        if published:
-            _discard_tree(target)
-        if kb1_published:
-            _discard_tree(kb1_target)
-        raise
-    except FileExistsError:
+    except (DamagedStageCommit, FileExistsError, StartStageGateError):
         _discard_tree(staging)
         _discard_tree(kb1_staging)
         if published:
@@ -1572,6 +1744,8 @@ def essay_sequence_new(
     module: str,
     step: str | None = None,
     parent: str | None = None,
+    start_stage: str | None = None,
+    previewFingerprint: str | None = None,
 ) -> dict[str, Any]:
     error = _module_error(module)
     if error:
@@ -1585,6 +1759,13 @@ def essay_sequence_new(
         return blocked
     if is_archived(module):
         return refuse("version", f"{module} is archived. Unarchive it before a new sequence.")
+    resolved_start_stage, stage_error = normalize_start_stage(start_stage)
+    if stage_error or resolved_start_stage is None:
+        return stage_error or refuse(
+            "version",
+            "Send a starting step from 1 to 10, including annotated-bibliography and critical-review.",
+        )
+
     numbers = sequence_numbers(module)
     if parent is None:
         parent_number = read_last_saved(module)
@@ -1609,16 +1790,54 @@ def essay_sequence_new(
             return refuse("version", f"{parent_id} is not on disk.")
     child = 1 if not numbers else max(numbers) + 1
     child_id = sequence_id(module, child)
+
+    start_info = inspect_parent_start_options(module, parent_number, child_id=child_id)
+    available_stages: list[str] = list(start_info["available_start_stages"])
+    recommended_stage: str = str(start_info["recommended_start_stage"])
+    if parent_id is None and resolved_start_stage != "1":
+        return refuse(
+            "version",
+            "A brand-new essay starts at Step 1 because there is no earlier version to carry forward.",
+            available_start_stages=available_stages,
+            recommended_start_stage=recommended_stage,
+            next="Start from Step 1.",
+        )
+    if parent_id is not None and resolved_start_stage not in available_stages:
+        from essay_writer.stages.stage_llm import brief_genre, stage_title
+
+        genre = brief_genre(parent_id)
+        target_label = stage_title(resolved_start_stage, genre)
+        rec_label = stage_title(recommended_stage, genre)
+        if resolved_start_stage == "10" and "9" in start_info["parent_saved"]:
+            reason = (
+                "Finish the independent review on the unchanged Word file "
+                f"before starting at {target_label}."
+            )
+        else:
+            reason = (
+                f"You cannot start at {target_label} yet because earlier steps or files "
+                f"are not ready on {parent_id}."
+            )
+        return refuse(
+            "version",
+            reason,
+            available_start_stages=available_stages,
+            recommended_start_stage=recommended_stage,
+            next=f"Choose Step 1, {rec_label}, or another available step.",
+        )
+
     payload = {
         "module": module,
         "parent": parent_id,
         "version_id": child_id,
         "action": "new-sequence",
+        "start_stage": resolved_start_stage,
     }
     fingerprint = {
         "parent": parent_id,
         "versions": [sequence_id(module, n) for n in sequence_numbers(module)],
         "parent_tree": parent_tree_pin(module, parent_number),
+        "start_stage": resolved_start_stage,
     }
     body: dict[str, Any] = {
         "ok": True,
@@ -1626,16 +1845,37 @@ def essay_sequence_new(
         "essay_id": child_id,
         "version_id": child_id,
         "parent": parent_id,
+        "start_stage": resolved_start_stage,
         "step": step,
         "wrote": False,
         "stored": False,
     }
     if step == PREVIEW:
         essay_dir(module).mkdir(parents=True, exist_ok=True)
-        body["digest"] = save_draft(module, SEQUENCE_NEW, payload, fingerprint)
+        draft_digest = save_draft(module, SEQUENCE_NEW, payload, fingerprint)
+        body["digest"] = draft_digest
+        body["previewFingerprint"] = draft_digest
+        body["recommended_start_stage"] = recommended_stage
+        body["available_start_stages"] = available_stages
+        body["start_stage_options"] = start_info["start_stage_options"]
+        body["start_stage_summary"] = start_info["start_stage_summary"]
         if parent_id is None:
             body["next"] = say(
                 f"This starts {child_id}. Say yes and I will create it. Nothing is written until then."
+            )
+        elif resolved_start_stage != "1":
+            from essay_writer.stages.stage_llm import brief_genre, stage_title
+
+            label = stage_title(resolved_start_stage, brief_genre(parent_id))
+            body["next"] = say(
+                f"This copies {parent_id} and starts {child_id} at {label}. "
+                "Say yes and I will copy it. Nothing is written until then."
+            )
+        elif len(available_stages) > 1:
+            body["next"] = say(
+                f"This copies {parent_id} and starts {child_id}. "
+                f"{start_info['start_stage_summary']} "
+                "Say yes and I will copy it. Nothing is written until then."
             )
         else:
             body["next"] = say(
@@ -1643,6 +1883,16 @@ def essay_sequence_new(
                 "Say yes and I will copy it. Nothing is written until then."
             )
         return body
+
+    if previewFingerprint is not None:
+        caller_fp = previewFingerprint.strip() if isinstance(previewFingerprint, str) else ""
+        if caller_fp != digest(payload):
+            return refuse(
+                "preview",
+                NO_MATCHING_DRAFT,
+                step=SAVE,
+                next="Ask me to show this step again, then save.",
+            )
     ready = confirm_ready(module, SEQUENCE_NEW, payload, fingerprint)
     if ready.get("ok") is False:
         ready["step"] = SAVE
@@ -1655,11 +1905,26 @@ def essay_sequence_new(
         from essay_writer.stages.stage_state import DAMAGED_COMMIT, DamagedStageCommit
 
         try:
-            clone_sequence(module, parent_number, child, reason="new-sequence")
+            clone_sequence(
+                module,
+                parent_number,
+                child,
+                reason="new-sequence",
+                start_stage=resolved_start_stage,
+            )
         except DamagedStageCommit as exc:
             return refuse(
                 "stage",
                 str(exc).strip() or DAMAGED_COMMIT,
+                wrote=False,
+                stored=False,
+            )
+        except StartStageGateError as exc:
+            return refuse(
+                "version",
+                str(exc),
+                available_start_stages=available_stages,
+                recommended_start_stage=recommended_stage,
                 wrote=False,
                 stored=False,
             )
@@ -1671,8 +1936,11 @@ def essay_sequence_new(
                 "I couldn't finish the new sequence, so I didn't keep a partial copy. "
                 "Say if you want me to try again.",
             )
+    start_idx = STAGE_ORDER.index(resolved_start_stage)
     body["wrote"] = True
     body["stored"] = True
+    body["current"] = resolved_start_stage
+    body["carried_stages"] = list(STAGE_ORDER[:start_idx])
     body["digest"] = digest(payload)
     consume_draft(module, SEQUENCE_NEW, payload)
     from essay_writer.stages.stage_run import door_card_reply
@@ -1692,5 +1960,8 @@ def essay_sequence_new(
         from essay_writer.specialists.grok_bot import saved_next
         from essay_writer.stages.stage_llm import brief_genre, stage_title
 
-        body["next"] = saved_next("1", stage_title("1", brief_genre(child_id)))
+        body["next"] = saved_next(
+            resolved_start_stage,
+            stage_title(resolved_start_stage, brief_genre(child_id)),
+        )
     return body
