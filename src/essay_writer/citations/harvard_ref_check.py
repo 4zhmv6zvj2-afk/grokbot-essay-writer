@@ -31,6 +31,139 @@ _ACCESSED = re.compile(r"\(Accessed:\s*([^)]*)\)", re.IGNORECASE)
 _ARTICLE_IN_PAGES = re.compile(r"\bpp?\.\s*([A-Za-z]\d{2,8}|\d{5,8})\b", re.IGNORECASE)
 _AUTHOR_SPLIT = re.compile(r"\s+(?:and|&)\s+", re.IGNORECASE)
 _INITIAL_GAP = re.compile(r"(?<=\b[^\W\d_]\.)\s+(?=[^\W\d_]\.)")
+_INSTR_TOKEN = re.compile(r'"((?:\\.|[^"])*)"|(\S+)')
+
+
+def _parse_citation_ids(instr: str) -> list[str]:
+    """Source ids referenced by one Word CITATION field instruction."""
+    tokens: list[tuple[bool, str]] = []
+    for match in _INSTR_TOKEN.finditer(instr):
+        if match.group(1) is not None:
+            tokens.append((True, re.sub(r"\\(.)", r"\1", match.group(1))))
+        else:
+            tokens.append((False, match.group(2)))
+    if len(tokens) < 2 or tokens[0][0] or tokens[0][1].casefold() != "citation":
+        return []
+    if not tokens[1][0] and tokens[1][1].startswith("\\"):
+        return []
+    ids: list[str] = [tokens[1][1].strip()]
+    idx = 2
+    while idx < len(tokens):
+        is_quoted, tok = tokens[idx]
+        if is_quoted or not tok.startswith("\\"):
+            idx += 1
+            continue
+        flag = tok.casefold()
+        has_arg = idx + 1 < len(tokens) and (
+            tokens[idx + 1][0] or not tokens[idx + 1][1].startswith("\\")
+        )
+        if flag == "\\m" and has_arg:
+            ids.append(tokens[idx + 1][1].strip())
+            idx += 2
+        elif flag in {"\\p", "\\l", "\\f", "\\s"} and has_arg:
+            idx += 2
+        else:
+            idx += 1
+    return [sid for sid in ids if sid]
+
+
+def _iter_citation_nodes(element: Any, tags: dict[str, str]) -> list[Any]:
+    nodes: list[Any] = []
+    for child in element:
+        tag = child.tag
+        if tag in {tags["r"], tags["fldSimple"]}:
+            nodes.append(child)
+        elif tag in {tags["hyperlink"], tags["ins"], tags["sdt"], tags["sdtContent"]}:
+            nodes.extend(_iter_citation_nodes(child, tags))
+    return nodes
+
+
+def _body_citation_keys(body: list[Any]) -> tuple[set[str], set[str]]:
+    """Structured citation keys in the essay body (Word CITATION fields and source markers)."""
+    from docx.oxml.ns import qn
+
+    from essay_writer.citations.writer_markers import marker_ids
+
+    tags = {
+        "r": qn("w:r"),
+        "fldSimple": qn("w:fldSimple"),
+        "fldChar": qn("w:fldChar"),
+        "fldCharType": qn("w:fldCharType"),
+        "instr": qn("w:instr"),
+        "instrText": qn("w:instrText"),
+        "hyperlink": qn("w:hyperlink"),
+        "ins": qn("w:ins"),
+        "sdt": qn("w:sdt"),
+        "sdtContent": qn("w:sdtContent"),
+    }
+    field_keys: set[str] = set()
+    marker_keys: set[str] = set()
+
+    def record_field_id(raw: str) -> None:
+        cleaned = raw.strip()
+        if not cleaned:
+            return
+        field_keys.add(cleaned.casefold())
+        doi = canonical_doi(cleaned).rstrip(".,;)")
+        if doi:
+            field_keys.add(doi)
+            field_keys.add(f"doi:{doi}")
+
+    for paragraph in body:
+        for short_id in marker_ids(paragraph.text or ""):
+            marker_keys.add(short_id.casefold())
+        depth = 0
+        in_result = False
+        instr_parts: list[str] = []
+        for node in _iter_citation_nodes(paragraph._p, tags):
+            if node.tag == tags["fldSimple"]:
+                if depth == 0:
+                    for sid in _parse_citation_ids(node.get(tags["instr"]) or ""):
+                        record_field_id(sid)
+                continue
+            for child in node:
+                if child.tag == tags["fldChar"]:
+                    kind = child.get(tags["fldCharType"])
+                    if kind == "begin":
+                        if depth == 0:
+                            instr_parts.clear()
+                            in_result = False
+                        depth += 1
+                    elif kind == "separate" and depth == 1:
+                        in_result = True
+                    elif kind == "end" and depth > 0:
+                        depth -= 1
+                        if depth == 0:
+                            for sid in _parse_citation_ids("".join(instr_parts)):
+                                record_field_id(sid)
+                            instr_parts.clear()
+                            in_result = False
+                elif child.tag == tags["instrText"]:
+                    if depth == 1 and not in_result and child.text:
+                        instr_parts.append(child.text)
+    return field_keys, marker_keys
+
+
+def _is_cited_in_body(
+    source: dict[str, object],
+    prepared: dict[str, object],
+    field_keys: set[str],
+    marker_keys: set[str],
+) -> bool:
+    if not field_keys and not marker_keys:
+        return False
+    for record in (source, prepared):
+        short_id = _text(record.get("short_id")).casefold()
+        if short_id and (short_id in marker_keys or short_id in field_keys):
+            return True
+        for key in ("source_id", "id"):
+            ident = _text(record.get(key)).casefold()
+            if ident and ident in field_keys:
+                return True
+        doi = canonical_doi(record.get("doi")).rstrip(".,;)")
+        if doi and (doi in field_keys or f"doi:{doi}" in field_keys):
+            return True
+    return False
 
 
 def claim_reference_pass(seat: str = "writer") -> dict[str, object]:
@@ -62,19 +195,23 @@ def sources_the_file_accounts_for(
     References section, is not a mismatch for this file. A source this
     function returns is still recorded when the check cannot line it up.
     """
+    dict_sources = [source for source in sources if isinstance(source, dict)]
     document = _open(path)
     if document is None:
-        return [source for source in sources if isinstance(source, dict)]
-    _body, references = _split(document)
+        return dict_sources
+    body, references = _split(document)
     if not references:
-        return [source for source in sources if isinstance(source, dict)]
+        return dict_sources
+    field_keys, marker_keys = _body_citation_keys(body)
     accounted: list[Any] = []
-    for source in sources:
-        if not isinstance(source, dict):
-            continue
+    for source in dict_sources:
         prepared = _normalized(source, essay_id)
-        if _match_paragraph(references, prepared) is not None:
+        if _match_paragraph(references, prepared) is not None or _is_cited_in_body(
+            source, prepared, field_keys, marker_keys
+        ):
             accounted.append(source)
+    if not accounted and dict_sources:
+        return dict_sources
     return accounted
 
 
@@ -116,7 +253,8 @@ def clear_reference_findings(
             checked=False,
             writer_clears_left=writer_clears_left(),
         )
-    misses = compliance_misses(path, reference_sources(essay_id), essay_id=essay_id)
+    sources = sources_the_file_accounts_for(path, reference_sources(essay_id), essay_id)
+    misses = compliance_misses(path, sources, essay_id=essay_id)
     if misses:
         return refuse(
             "harvard-references",
