@@ -210,8 +210,6 @@ def sources_the_file_accounts_for(
             source, prepared, field_keys, marker_keys
         ):
             accounted.append(source)
-    if not accounted and dict_sources:
-        return dict_sources
     return accounted
 
 
