@@ -89,7 +89,6 @@ from essay_writer.word.docx_primitives import (
 )
 from essay_writer.word.draft_from_review import CRITICAL_REVIEW
 from essay_writer.word.draft_record import (
-    _WORD,
     read_markers,
     record_from_pack,
     resolve_saved_sources,
@@ -291,6 +290,7 @@ def word_manifest(
     report = dict(report)
     report["sources"] = kept_sources
     report["sections"] = kept_sections
+    _sync_rendered_word_count(essay_id, prepared, report)
     stamped = dict(report)
     reference_lines = without_withheld_reference_lines(
         essay_id,
@@ -1298,6 +1298,17 @@ def _write_word_pair(
             )
             if reg and not _clean_text(requirements.get("registration_number")):
                 requirements["registration_number"] = reg
+            if tp_labels and isinstance(pack.get("title_page_fields"), Mapping):
+                supplied_fields = {
+                    str(k).strip(): str(v).strip()
+                    for k, v in pack["title_page_fields"].items()
+                    if isinstance(k, str)
+                    and isinstance(v, str)
+                    and k.strip().casefold() in tp_labels
+                    and v.strip()
+                }
+                if supplied_fields:
+                    requirements["title_page_fields"] = supplied_fields
         merged_layout = dict(layout_for(essay_id))
         raw_req_layout = requirements.get("page_layout")
         if isinstance(raw_req_layout, Mapping):
@@ -1767,8 +1778,11 @@ def _render_cover_lines(
     title: str, sections: Sequence[Mapping[str, Any]], req: Mapping[str, Any], counted: int
 ) -> list[str]:
     """Cover lines from requirements: title, programme, module, and counted words (never a student name)."""
-    alts = (_clean_text(req.get(k)) for k in ("title", "assignment_title", "question"))
-    resolved = title or next((v for v in alts if v), "")
+    alts = (
+        _cover_stored_title(req.get(k)) or _clean_text(req.get(k))
+        for k in ("title", "assignment_title", "question")
+    )
+    resolved = _cover_stored_title(title) or next((v for v in alts if v), "") or _clean_text(title)
     programme_raw = _clean_text(req.get("programme"))
     programme = (
         programme_raw
@@ -1784,12 +1798,130 @@ def _render_cover_lines(
         reg = _clean_text(req.get("registration_number")) or _clean_text(req.get("student_number"))
         if reg:
             candidates.append(f"Registration number: {reg}")
+    if isinstance(tp, Mapping):
+        raw_fields = req.get("title_page_fields")
+        if isinstance(raw_fields, Mapping):
+            by_lower = {
+                str(k).strip().casefold(): _clean_text(v)
+                for k, v in raw_fields.items()
+                if isinstance(k, str)
+            }
+            for label in tp.get("labels") or ():
+                if not isinstance(label, str) or not label.strip():
+                    continue
+                val = by_lower.get(label.strip().rstrip(":").strip().casefold())
+                if val and val not in candidates:
+                    candidates.append(val)
     candidates.append(f"Word count: {counted}")
     sec_dicts = [
         {"heading": str(s.get("heading") or ""), "body": "\n".join(s.get("paragraphs") or ())}
         for s in sections
     ]
     return _cover_without_opening(candidates, sec_dicts)
+
+
+def _sync_rendered_word_count(
+    essay_id: str,
+    pack: dict[str, Any],
+    report: dict[str, Any],
+) -> None:
+    """Align manifest word_count and word-count blockers with render_word's rendered body count."""
+    from essay_writer.brief.brief_checks import word_rules_for
+    from essay_writer.word.gates import count_rendered_body_words
+    from essay_writer.word.rewrite_baseline import rewrite_vs_opened_word, stricter_invented_max
+
+    raw_wc = report.get("word_count")
+    if not isinstance(raw_wc, dict):
+        return
+    rules = word_rules_for(essay_id, pack)
+    exclude_cites = bool(rules.get("exclude_in_text_citations"))
+    draft_record = record_from_pack(
+        {
+            "title": report.get("title") or pack.get("title") or "",
+            "sections": list(report.get("sections") or ()),
+        }
+    )
+    if list_written(essay_id):
+        render_sources = resolve_saved_sources(essay_id, None)
+    else:
+        raw_sources = [
+            dict(item) for item in (report.get("sources") or ()) if isinstance(item, Mapping)
+        ]
+        render_sources = resolve_saved_sources(essay_id, raw_sources)
+    try:
+        rendered_counted = count_rendered_body_words(
+            draft_record,
+            render_sources,
+            exclude_citations=exclude_cites,
+        )
+    except ValueError:
+        return
+    if rendered_counted == raw_wc.get("counted"):
+        return
+
+    wc = dict(raw_wc)
+    wc["counted"] = rendered_counted
+    low = wc.get("low")
+    high = wc.get("high")
+    blockers = [
+        item
+        for item in (report.get("blockers") or ())
+        if not (isinstance(item, Mapping) and item.get("code") == "word-count")
+    ]
+    notes = [
+        item
+        for item in (report.get("notes") or ())
+        if not (isinstance(item, Mapping) and item.get("code") == "word-count")
+    ]
+    if isinstance(low, int) and isinstance(high, int):
+        inside = low <= rendered_counted <= high
+        wc["inside"] = inside
+        if not inside:
+            waived = False
+            if (
+                essay_id
+                and rendered_counted > high
+                and pack.get("word_count_acknowledged") is not True
+                and stricter_invented_max(essay_id, rules, high=high) is not None
+            ):
+                decision = rewrite_vs_opened_word(
+                    essay_id,
+                    "",
+                    rules,
+                    counted=rendered_counted,
+                    high=high,
+                    counter="words",
+                    exclude_citations=exclude_cites,
+                )
+                waived = bool(decision["waive_word"] and not decision["document_still_fails"])
+            if pack.get("word_count_acknowledged") is True:
+                notes.append(
+                    {
+                        "code": "word-count",
+                        "reason": "Word count sits outside the declared band. A person acknowledged that.",
+                    }
+                )
+            elif waived:
+                notes.append(
+                    {
+                        "code": "word-count",
+                        "reason": "The opened Word file already exceeds this invented band.",
+                    }
+                )
+            else:
+                blockers.append(
+                    {
+                        "code": "word-count",
+                        "reason": (
+                            f"This draft is {rendered_counted} words. The brief allows {low}–{high}. "
+                            "Shorten it, or tell me you accept this length."
+                        ),
+                    }
+                )
+    report["word_count"] = wc
+    report["blockers"] = blockers
+    report["notes"] = notes
+    report["passed"] = not blockers
 
 
 def render_word(
@@ -1805,15 +1937,15 @@ def render_word(
     if not isinstance(excl, bool):
         band = requirements.get("word_band")
         excl = band.get("exclude_in_text_citations") if isinstance(band, Mapping) else False
-    counted = 0
-    for sec in sections:
-        for para in sec["paragraphs"]:
-            spans, _ = read_markers(para)
-            rendered = para
-            for span in reversed(spans):
-                rep = " " if excl is True else _span_in_text(span, by_lookup, prepared, cited_ids)
-                rendered = rendered[: span.start] + rep + rendered[span.end :]
-            counted += len(_WORD.findall(rendered))
+    from essay_writer.word.gates import count_rendered_sections
+
+    counted = count_rendered_sections(
+        sections,
+        by_lookup,
+        prepared,
+        cited_ids,
+        exclude_citations=excl is True,
+    )
 
     raw_layout = requirements.get("page_layout")
     layout = dict(raw_layout) if isinstance(raw_layout, Mapping) else {}

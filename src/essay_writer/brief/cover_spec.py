@@ -31,9 +31,34 @@ _MODULE_CODE = re.compile(
     r"(?i:\bmodule(?:\s+code\b\s*[:\-]?|\s*[:\-]))\s*([A-Z]{2,6}\d{3,4}(?:[A-Z]{2,8})?)\b"
 )
 _MODULE_TITLE = re.compile(r"(?im)^\s*module\s+title\s*:\s*(.+)$")
-_TITLE_PAGE = re.compile(r"(?im)^\s*(?:title|cover)\s+page\s*:\s*(.+)$")
+_TITLE_PAGE = re.compile(
+    r"(?im)^\s*(?:[-*•]\s+)?(?:title|cover)\s+(?:page|sheet)(?:\s*\([^()\n]{1,40}\))?\s*:\s*(.+)$"
+)
 _TITLE_PAGE_SAYS = re.compile(
-    r"(?im)(?:^\s*|[.!?]\s+)(?:title|cover)\s+page\s+(?:should|must|needs to|needs)\s+([^.\n]+)"
+    r"(?im)(?:^\s*|[.!?]\s+)"
+    r"(?:(?:the|a|an|your)\s+)?(?:anonymous\s+)?"
+    r"(?:title|cover)\s+(?:page|sheet)\s+"
+    r"(?:(?:should|must|needs\s+to|needs)\s+|(?:with|showing|containing|including|listing)\s+)"
+    r"([^.\n]+)"
+)
+_TITLE_PAGE_WITH = re.compile(
+    r"(?im)(?:^\s*|[.!?]\s+)"
+    r"(?:please\s+)?"
+    r"(?:include|provide|attach|add|use|submit)\s+"
+    r"(?:(?:a|an|the|your)\s+)?(?:anonymous\s+)?"
+    r"(?:title|cover)\s+(?:page|sheet)\s+"
+    r"(?:with|showing|containing|including|listing|stating|specifying)\s+"
+    r"([^.\n]+)"
+)
+_TITLE_PAGE_ON = re.compile(
+    r"(?im)(?:^\s*|[.!?]\s+)"
+    r"(?:"
+    r"on\s+(?:the|a|an|your)\s+(?:anonymous\s+)?(?:title|cover)\s+(?:page|sheet)\s*,?\s*"
+    r"(?:please\s+)?(?:include|show|list|state|provide|put|give)\s+([^.\n]+)"
+    r"|"
+    r"(?:please\s+)?(?:include|show|list|state|provide|put|give)\s+([^.\n]+?)\s+"
+    r"on\s+(?:the|a|an|your)\s+(?:anonymous\s+)?(?:title|cover)\s+(?:page|sheet)\b"
+    r")"
 )
 _MINT_STOP = frozenset({"the", "a", "an", "of", "and", "for", "module", "assignment", "individual"})
 
@@ -89,6 +114,14 @@ _NAME_OFF = re.compile(
     r"\byour name (?:stays off|is not|must not|should not)\b"
     r")"
 )
+_ANONYMOUS_MARKING = re.compile(
+    r"(?i)(?:"
+    r"\banonymous\s+(?:cover\s+(?:page|sheet)|title\s+(?:page|sheet)|marking|submission|assessment)\b|"
+    r"\b(?:title|cover)\s+(?:page|sheet)\s*(?:\(\s*anonymous\s*\)|:\s*anonymous\b)|"
+    r"\bmarked\s+anonymously\b|"
+    r"\bsubmit(?:ted)?\s+anonymously\b"
+    r")"
+)
 _NAME_ON = re.compile(
     r"(?i)(?:include|show|print|carries|with) (?:the |a |your )?student name|"
     r"title page[^\n]{0,80}\bstudent name\b"
@@ -100,7 +133,9 @@ _REG_ASK = re.compile(
     r"candidate numbers?|enrolment numbers?|enrollment numbers?|matriculation numbers?)\b"
 )
 _REG_NEG = re.compile(r"(?i)\b(?:do not|don't|must not|should not|without|no)\b")
-_TITLE_HEADING = re.compile(r"(?i)^\s*#{0,3}\s*title\s+page\s*:?\s*$")
+_TITLE_HEADING = re.compile(
+    r"(?i)^\s*#{0,3}\s*(?:anonymous\s+)?(?:title|cover)\s+(?:page|sheet)\s*:?\s*$"
+)
 _TITLE_BULLET = re.compile(r"^\s*(?:[-*]|\d{1,2}[.)])\s+")
 _TITLE_NEXT = re.compile(
     r"(?i)^\s*#{0,3}\s*(?:aim|assignment(?:\s+task|\s+question)?|question|task|"
@@ -153,15 +188,17 @@ _ASK_LEAD = re.compile(r"(?i)^(?:please\s+)?(?:include|show|print|state|list|giv
 # "It should specify the module title, ..." is a list of fields, not one field.
 _FIELD_CUE = re.compile(
     r"(?i)^(?:please\s+)?"
-    r"(?:(?:it|this|the|a)\s+)?"
-    r"(?:(?:title|cover)\s+page\s+)?"
+    r"(?:(?:it|this|the|a|an|your)\s+)?"
+    r"(?:anonymous\s+)?"
+    r"(?:(?:title|cover)\s+(?:page|sheet)\s+)?"
     r"(?:(?:should|must|needs to|needs)\s+)?"
     r"(?:also\s+)?"
     r"(?:specify|specifies|specified|include|includes|included|including|"
-    r"show|shows|list|lists|state|states|give|gives)\s+"
+    r"show|shows|showing|list|lists|listing|state|states|stating|"
+    r"give|gives|contain|contains|containing|with)\s+"
 )
 _FIELD_CUE_WORTH = re.compile(
-    r"(?i)\b(?:should|must|please)\b|\b(?:title|cover)\s+page\b|,|\band\b"
+    r"(?i)\b(?:should|must|please)\b|\b(?:title|cover)\s+(?:page|sheet)\b|,|\band\b"
 )
 _INSTRUCTION_WORD = re.compile(
     r"(?i)\b(?:should|must|specify|specifies|include|includes|including|"
@@ -214,6 +251,8 @@ _NOT_A_FIELD = frozenset(
         "satisfactory",
         "appropriate",
         "relevant",
+        "anonymous",
+        "anonymously",
     }
 )
 _ASSIGNMENT_LINE = re.compile(r"(?im)^[ \t>*_-]*assignment(?:\s+title)?(?:\s+\d+)?\s*:\s*(.+?)\s*$")
@@ -530,12 +569,15 @@ def _registration_asked(labels: str) -> bool:
 def _title_page_blob(labels: str) -> str:
     """The title-page line, plus a bare Title page heading and the lines under it."""
     parts: list[str] = []
-    listed = _TITLE_PAGE.search(labels)
-    if listed:
-        parts.append(listed.group(1))
-    says = _TITLE_PAGE_SAYS.search(labels)
-    if says:
-        parts.append(says.group(1))
+    for pattern in (_TITLE_PAGE, _TITLE_PAGE_SAYS, _TITLE_PAGE_WITH):
+        for match in pattern.finditer(labels):
+            snippet = match.group(1).strip()
+            if snippet and snippet not in parts:
+                parts.append(snippet)
+    for match in _TITLE_PAGE_ON.finditer(labels):
+        snippet = (match.group(1) or match.group(2) or "").strip()
+        if snippet and snippet not in parts:
+            parts.append(snippet)
     lines = labels.splitlines()
     index = 0
     while index < len(lines):
@@ -846,7 +888,7 @@ def title_page_spec(text: str) -> dict[str, Any]:
     if not isinstance(text, str) or not text.strip():
         return spec
     labels = _plain_brief(text)
-    if _NAME_OFF.search(labels):
+    if _NAME_OFF.search(labels) or _ANONYMOUS_MARKING.search(labels):
         spec["name"] = "forbidden"
     elif _NAME_ON.search(labels):
         spec["name"] = "required"
@@ -862,13 +904,23 @@ def title_page_spec(text: str) -> dict[str, Any]:
                 continue
             if key == "name" and not _positive_name_ask(ask):
                 continue
+            if key == "registration" and not spec["registration"]:
+                continue
             if _has_label(folded, label) and key not in spec["fields"]:
                 spec["fields"].append(key)
+        if "assignment_title" not in spec["fields"]:
+            for phrase in _phrase_items(ask):
+                cleaned = _ASK_ARTICLE.sub("", phrase.casefold().strip()).strip()
+                if cleaned == "title":
+                    spec["fields"].append("assignment_title")
+                    break
         if "name" in spec["fields"] and spec["name"] == "silent":
             spec["name"] = "required"
     if spec["name"] == "forbidden":
         spec["fields"] = [key for key in spec["fields"] if key != "name"]
-    if spec["registration"] and "registration" not in spec["fields"]:
+    if not spec["registration"]:
+        spec["fields"] = [key for key in spec["fields"] if key != "registration"]
+    elif "registration" not in spec["fields"]:
         spec["fields"].append("registration")
     spec["labels"] = _unknown_cover_labels(ask, labels)
     return scrub_title_page_labels(spec, labels)

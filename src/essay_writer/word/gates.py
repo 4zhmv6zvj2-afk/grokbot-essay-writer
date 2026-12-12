@@ -7,20 +7,24 @@ The writer seat does not pass itself.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
 import essay_writer.brief.brief_checks as brief_checks
 from essay_writer.brief.diary import blocked_identity_keys
+from essay_writer.citations.harvard import in_text as harvard_in_text
 from essay_writer.citations.not_in_sources import read_gathered_text
 from essay_writer.citations.textutil import decode_stored_text, sentences
 from essay_writer.research.min_sources import gate_block
 from essay_writer.stages.stage_llm import brief_genre
-from essay_writer.student_voice import say
+from essay_writer.student_voice import prose_for_surface, say
+from essay_writer.word.docx_primitives import HASH_HEADING
 from essay_writer.word.draft_record import (
+    _WORD,
     check_record_citations,
+    read_markers,
     record_from_pack,
     render_marker_text,
     resolve_saved_sources,
@@ -452,9 +456,16 @@ def _build_citation_context(ctx: _GateContext) -> _CitationContext:
     low, high = _band_edges(rules) if isinstance(rules, dict) and rules else (None, None)
     exclude_cites = bool(rules.get("exclude_in_text_citations"))
     record = record_from_pack(ctx.pack_data if ctx.pack_sent else None, ctx.body)
+    from essay_writer.research.saved_sources import list_written
+
+    written = bool(ctx.essay_id) and list_written(ctx.essay_id)
     saved_sources = resolve_saved_sources(
         ctx.essay_id,
-        ctx.pack_data.get("sources") if ctx.pack_sent and "sources" in ctx.pack_data else None,
+        None
+        if written
+        else (
+            ctx.pack_data.get("sources") if ctx.pack_sent and "sources" in ctx.pack_data else None
+        ),
     )
     cite_check = check_record_citations(
         record,
@@ -512,8 +523,172 @@ def _draft_sections_for_word_check(
     return draft_sections
 
 
+_BULLET_LINE = re.compile(r"^[ \t]*[-*•][ \t]+(\S.*)$")
+_RULE_ONLY = re.compile(r"^[-*•\s]+$")
+
+
+def bullet_item_text(text: str) -> str | None:
+    """Return stripped bullet text for a `- `, `* `, or `• ` paragraph, or None for ordinary prose."""
+    match = _BULLET_LINE.match(text)
+    if match is None:
+        return None
+    item = match.group(1)
+    if _RULE_ONLY.fullmatch(item):
+        return None
+    return item
+
+
+def _clean_source_text(value: object) -> str:
+    return (
+        str(value).strip() if isinstance(value, (int, str)) and not isinstance(value, bool) else ""
+    )
+
+
+def _prepare_count_sources(
+    sources: Sequence[Mapping[str, Any]],
+    sections: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[str]]:
+    prepared: list[dict[str, Any]] = []
+    by_lookup: dict[str, dict[str, Any]] = {}
+    dups: set[str] = set()
+    canons: set[str] = set()
+    for src in sources:
+        if not isinstance(src, Mapping):
+            raise ValueError("Each source must be an object.")
+        row = dict(src)
+        short_id = _clean_source_text(row.get("short_id"))
+        canon = (
+            _clean_source_text(row.get("source_id"))
+            or _clean_source_text(row.get("id"))
+            or short_id
+        )
+        if canon:
+            if canon in canons:
+                raise ValueError(f"{canon}: two sources share one source id.")
+            canons.add(canon)
+            row["source_id"] = canon
+        prepared.append(row)
+        key = short_id or canon
+        if key in by_lookup:
+            dups.add(key)
+        elif key:
+            by_lookup[key] = row
+    cited: list[str] = []
+    seen: set[str] = set()
+    chunks: list[str] = []
+    for sec in sections:
+        head = str(sec.get("heading") or "")
+        if head.strip():
+            chunks.append(head)
+        chunks.extend(p for p in (sec.get("paragraphs") or ()) if isinstance(p, str))
+    for text in chunks:
+        spans, broken = read_markers(text)
+        if broken:
+            raise ValueError(f"Unreadable citation marker: {broken[0]}")
+        for span in spans:
+            for item in span.items:
+                if item.source_id in dups:
+                    raise ValueError(f"{item.source_id}: duplicate source id.")
+                matched = by_lookup.get(item.source_id)
+                if matched is None:
+                    raise ValueError(f"{item.source_id}: that source is not on the list.")
+                canon = _clean_source_text(matched.get("source_id"))
+                if not canon:
+                    raise ValueError(f"{item.source_id}: missing source id.")
+                if canon not in seen:
+                    seen.add(canon)
+                    cited.append(canon)
+    return prepared, by_lookup, cited
+
+
+def count_rendered_sections(
+    sections: Sequence[Mapping[str, Any]],
+    by_lookup: Mapping[str, Any],
+    prepared: Sequence[Mapping[str, Any]],
+    cited_ids: Sequence[str],
+    *,
+    exclude_citations: bool,
+) -> int:
+    """Count words in rendered Word body paragraphs (matching render_word and Stage 9)."""
+    counted = 0
+    for sec in sections:
+        for ptext in sec.get("paragraphs") or ():
+            if not isinstance(ptext, str) or not ptext.strip():
+                continue
+            cleaned_para = prose_for_surface(ptext, "word")
+            if not cleaned_para.strip():
+                continue
+            if HASH_HEADING.match(cleaned_para.strip()):
+                continue
+            bullet = bullet_item_text(cleaned_para)
+            body_text = bullet if bullet is not None else cleaned_para
+            spans, _ = read_markers(body_text)
+            rendered = body_text
+            for span in reversed(spans):
+                if exclude_citations:
+                    rep = " "
+                else:
+                    mk = [
+                        {
+                            "source_id": str(by_lookup[i.source_id]["source_id"]),
+                            "form": span.form,
+                            "page": i.page,
+                        }
+                        for i in span.items
+                    ]
+                    rep = harvard_in_text(mk, prepared, cited_ids)
+                rendered = rendered[: span.start] + rep + rendered[span.end :]
+            counted += len(_WORD.findall(rendered))
+    return counted
+
+
+def count_rendered_body_words(
+    draft: Mapping[str, Any],
+    sources: Sequence[Mapping[str, Any]],
+    *,
+    exclude_citations: bool = False,
+) -> int:
+    """Count rendered body words for a marker draft record and source list."""
+    raw_sections = draft.get("sections")
+    if not isinstance(raw_sections, Sequence) or isinstance(raw_sections, (str, bytes)):
+        raise ValueError("The draft record is not readable.")
+    sections: list[dict[str, Any]] = []
+    for sec in raw_sections:
+        if not isinstance(sec, Mapping) or not isinstance(sec.get("heading"), str):
+            raise ValueError("The draft record is not readable.")
+        paras = sec.get("paragraphs")
+        if (
+            not isinstance(paras, Sequence)
+            or isinstance(paras, (str, bytes))
+            or any(not isinstance(p, str) for p in paras)
+        ):
+            raise ValueError("The draft record is not readable.")
+        sections.append({"heading": sec["heading"], "paragraphs": list(paras)})
+    prepared, by_lookup, cited_ids = _prepare_count_sources(sources, sections)
+    return count_rendered_sections(
+        sections,
+        by_lookup,
+        prepared,
+        cited_ids,
+        exclude_citations=exclude_citations,
+    )
+
+
+def _rendered_word_count(ctx: _GateContext, cite_ctx: _CitationContext) -> int:
+    """Count words using the same rendered-body definition as render_word and Stage 9."""
+    record = record_from_pack(ctx.pack_data if ctx.pack_sent else None, ctx.body)
+    try:
+        return count_rendered_body_words(
+            record,
+            cite_ctx.saved_sources,
+            exclude_citations=cite_ctx.exclude_cites,
+        )
+    except ValueError:
+        return int(cite_ctx.cite_check["word_count"])
+
+
 def _gate_word_band(ctx: _GateContext, cite_ctx: _CitationContext) -> _WordBandResult:
-    count = cite_ctx.cite_check["word_count"]
+    count = _rendered_word_count(ctx, cite_ctx)
     low, high = cite_ctx.low, cite_ctx.high
     if (
         ctx.pack_data.get("word_count_acknowledged") is True

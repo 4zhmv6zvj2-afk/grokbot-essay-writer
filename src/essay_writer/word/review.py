@@ -55,7 +55,9 @@ from essay_writer.word.docx_primitives import (
     WORD_TITLE_LIMIT,
     add_heading,
     document_title,
+    docx_style_names,
     open_docx_safe,
+    paragraph_style_name,
     save_docx,
     style_document,
 )
@@ -127,9 +129,11 @@ class OpenedDocxRead(_OpenedDocxReadRequired, total=False):
     """Result of opening one Word file (with optional citation check)."""
 
     citations: bool
+    word_band_text: str
+    word_band_text_no_citations: str
 
 
-class OpenedWordCopy(TypedDict):
+class OpenedWordCopy(TypedDict, total=False):
     """One opened copy (student or Documents) of the finished Word file."""
 
     role: str
@@ -139,6 +143,8 @@ class OpenedWordCopy(TypedDict):
     sha256: str | None
     excerpt: str
     has_citation_fields: bool
+    word_band_text: str
+    word_band_text_no_citations: str
 
 
 class _OpenedWordReportRequired(TypedDict):
@@ -158,6 +164,8 @@ class OpenedWordReport(_OpenedWordReportRequired, total=False):
 
     unreadable: bool
     copies_sha256: list[CopyShaEntry]
+    word_band_text: str
+    word_band_text_no_citations: str
 
 
 class SubmitUnlockReport(TypedDict):
@@ -264,32 +272,171 @@ def _has_citation_fields(document: Any) -> bool:
     return False
 
 
-def _paragraph_visible_text(p_el: Any) -> str:
+def _paragraph_visible_text(p_el: Any, *, exclude_citation_fields: bool = False) -> str:
     """Visible paragraph text omitting deleted runs, field codes, and nested text-box paragraphs."""
     w_t = qn("w:t")
     w_p = qn("w:p")
     w_tab = qn("w:tab")
     w_br = qn("w:br")
     w_cr = qn("w:cr")
-    skip_tags = frozenset({qn("w:del"), qn("w:delText"), qn("w:instrText")})
+    w_fld_char = qn("w:fldChar")
+    w_fld_simple = qn("w:fldSimple")
+    w_instr = qn("w:instrText")
+    skip_tags = frozenset({qn("w:del"), qn("w:delText"), w_instr})
     chunks: list[str] = []
 
-    def _walk(node: Any) -> None:
+    if not exclude_citation_fields:
+
+        def _walk(node: Any) -> None:
+            tag = getattr(node, "tag", None)
+            if tag in skip_tags or (tag == w_p and node is not p_el):
+                return
+            if tag == w_t:
+                if node.text:
+                    chunks.append(node.text)
+                return
+            if tag in (w_tab, w_br, w_cr):
+                chunks.append("\t" if tag == w_tab else "\n")
+                return
+            for child in node:
+                _walk(child)
+
+        _walk(p_el)
+        return "".join(chunks).strip()
+
+    depth = 0
+    in_result = False
+    instr_parts: list[str] = []
+    result_parts: list[str] = []
+
+    def _walk_no_cite(node: Any) -> None:
+        nonlocal depth, in_result
         tag = getattr(node, "tag", None)
-        if tag in skip_tags or (tag == w_p and node is not p_el):
+        if tag in {qn("w:del"), qn("w:delText")} or (tag == w_p and node is not p_el):
+            return
+        if tag == w_fld_simple:
+            instr = str(node.get(qn("w:instr")) or "")
+            if "CITATION" in instr.upper():
+                if depth == 0:
+                    chunks.append(" ")
+                return
+            for child in node:
+                _walk_no_cite(child)
+            return
+        if tag == w_fld_char:
+            kind = node.get(qn("w:fldCharType"))
+            if kind == "begin":
+                if depth == 0:
+                    instr_parts.clear()
+                    result_parts.clear()
+                    in_result = False
+                depth += 1
+            elif kind == "separate" and depth == 1:
+                in_result = True
+            elif kind == "end" and depth > 0:
+                depth -= 1
+                if depth == 0:
+                    if "CITATION" in "".join(instr_parts).upper():
+                        chunks.append(" ")
+                    else:
+                        chunks.extend(result_parts)
+                    instr_parts.clear()
+                    result_parts.clear()
+                    in_result = False
+            return
+        if tag == w_instr:
+            if depth == 1 and not in_result and node.text:
+                instr_parts.append(node.text)
             return
         if tag == w_t:
             if node.text:
-                chunks.append(node.text)
+                if depth > 0:
+                    if in_result:
+                        result_parts.append(node.text)
+                else:
+                    chunks.append(node.text)
             return
         if tag in (w_tab, w_br, w_cr):
-            chunks.append("\t" if tag == w_tab else "\n")
+            piece = "\t" if tag == w_tab else "\n"
+            if depth > 0:
+                if in_result:
+                    result_parts.append(piece)
+            else:
+                chunks.append(piece)
             return
         for child in node:
-            _walk(child)
+            _walk_no_cite(child)
 
-    _walk(p_el)
+    _walk_no_cite(p_el)
+    if depth > 0 and result_parts and "CITATION" not in "".join(instr_parts).upper():
+        chunks.extend(result_parts)
     return "".join(chunks).strip()
+
+
+def _is_page_break_paragraph(p_el: Any) -> bool:
+    """True when a paragraph is an empty cover page break (w:br w:type='page')."""
+    if _paragraph_visible_text(p_el):
+        return False
+    w_br = qn("w:br")
+    w_type = qn("w:type")
+    return any(br.get(w_type) == "page" for br in p_el.iter(w_br))
+
+
+def _docx_word_band_texts(document: Any) -> tuple[str, str]:
+    """Body-prose text for word-band checks (with and without Word CITATION fields).
+
+    Cover lines (before the cover page break or up through Word count: N),
+    Heading-styled paragraphs, tables, and the References section stay out so
+    Stage 9 matches render_word and pre-Word gates.
+    """
+    style_names = docx_style_names(document)
+    paras = list(document.paragraphs)
+    start = 0
+    non_empty_seen = 0
+    for idx, para in enumerate(paras):
+        if _is_page_break_paragraph(para._p):
+            start = idx + 1
+            break
+        visible = _paragraph_visible_text(para._p)
+        if not visible:
+            continue
+        style_name = paragraph_style_name(para, style_names)
+        if style_name.startswith("Heading") or visible.casefold() == "references":
+            break
+        non_empty_seen += 1
+        if non_empty_seen >= 25:
+            break
+    if start == 0:
+        non_empty_idx = 0
+        for idx, para in enumerate(paras):
+            visible = _paragraph_visible_text(para._p)
+            if not visible:
+                continue
+            if _COVER_WORD_COUNT.match(visible):
+                start = idx + 1
+                break
+            non_empty_idx += 1
+            if non_empty_idx >= 10:
+                break
+
+    with_cites: list[str] = []
+    without_cites: list[str] = []
+    for para in paras[start:]:
+        visible = _paragraph_visible_text(para._p)
+        if not visible:
+            continue
+        if visible.casefold() == "references":
+            break
+        style_name = paragraph_style_name(para, style_names)
+        if style_name.startswith("Heading"):
+            continue
+        if cover_residue_line(visible):
+            continue
+        with_cites.append(visible)
+        no_cite = _paragraph_visible_text(para._p, exclude_citation_fields=True)
+        if no_cite:
+            without_cites.append(no_cite)
+    return "\n".join(with_cites), "\n".join(without_cites)
 
 
 def _read_docx(path: Path) -> OpenedDocxRead:
@@ -322,6 +469,7 @@ def _read_docx(path: Path) -> OpenedDocxRead:
             texts.append(piece)
             total_chars += len(piece)
         has_fields = _has_citation_fields(document)
+        word_band_text, word_band_text_no_citations = _docx_word_band_texts(document)
     except DOCX_OPEN_ERRORS:
         return {
             "exists": True,
@@ -342,6 +490,8 @@ def _read_docx(path: Path) -> OpenedDocxRead:
         "excerpt": texts[0][:240] if texts else "",
         "unreadable": False,
         "has_citation_fields": has_fields,
+        "word_band_text": word_band_text,
+        "word_band_text_no_citations": word_band_text_no_citations,
     }
 
 
@@ -388,21 +538,24 @@ def open_finished_word(essay_id: str, *, documents: Path | None = None) -> Opene
             }
         if not read.get("opened"):
             continue
-        opened_copies.append(
-            {
-                "role": role,
-                "place": place,
-                "text": read["text"],
-                "paragraphs": read["paragraphs"],
-                "sha256": read["sha256"],
-                "excerpt": read["excerpt"],
-                "has_citation_fields": bool(read.get("has_citation_fields")),
-            }
-        )
+        entry: OpenedWordCopy = {
+            "role": role,
+            "place": place,
+            "text": read["text"],
+            "paragraphs": read["paragraphs"],
+            "sha256": read["sha256"],
+            "excerpt": read["excerpt"],
+            "has_citation_fields": bool(read.get("has_citation_fields")),
+        }
+        if isinstance(read.get("word_band_text"), str):
+            entry["word_band_text"] = read["word_band_text"]
+        if isinstance(read.get("word_band_text_no_citations"), str):
+            entry["word_band_text_no_citations"] = read["word_band_text_no_citations"]
+        opened_copies.append(entry)
     if not opened_copies:
         return absent
     primary = next((item for item in opened_copies if item["role"] == "student"), opened_copies[0])
-    return {
+    report: OpenedWordReport = {
         "exists": True,
         "opened": True,
         "text": primary["text"],
@@ -417,6 +570,11 @@ def open_finished_word(essay_id: str, *, documents: Path | None = None) -> Opene
         ],
         "has_citation_fields": bool(primary.get("has_citation_fields")),
     }
+    if isinstance(primary.get("word_band_text"), str):
+        report["word_band_text"] = primary["word_band_text"]
+    if isinstance(primary.get("word_band_text_no_citations"), str):
+        report["word_band_text_no_citations"] = primary["word_band_text_no_citations"]
+    return report
 
 
 def _body_without_references(text: str) -> str:
@@ -1053,7 +1211,13 @@ def _body_for_word_band(text: str) -> str:
     return "\n".join(kept)
 
 
-def _missed_word_band(essay_id: str, text: str) -> dict[str, Any] | None:
+def _missed_word_band(
+    essay_id: str,
+    text: str,
+    *,
+    body_text: str | None = None,
+    body_text_no_citations: str | None = None,
+) -> dict[str, Any] | None:
     """The parsed word band when the opened body sits outside it. No band is added."""
     raw_band = assignment_requirements(essay_id).get("word_band")
     band = dict(raw_band) if isinstance(raw_band, dict) else {}
@@ -1061,9 +1225,19 @@ def _missed_word_band(essay_id: str, text: str) -> dict[str, Any] | None:
     high = band.get("max")
     if not isinstance(low, int) or not isinstance(high, int):
         return None
+    saved_pack = load_state(essay_id).get("saved_pack")
+    if isinstance(saved_pack, dict) and saved_pack.get("word_count_acknowledged") is True:
+        return None
+    exclude_cites = bool(band.get("exclude_in_text_citations"))
+    if exclude_cites and body_text_no_citations is not None:
+        source_body = body_text_no_citations
+    elif not exclude_cites and body_text is not None:
+        source_body = body_text
+    else:
+        source_body = _body_for_word_band(text)
     counted = count_words(
-        _body_for_word_band(text),
-        exclude_citations=bool(band.get("exclude_in_text_citations")),
+        source_body,
+        exclude_citations=exclude_cites,
     )
     if low <= counted <= high:
         return None
@@ -1076,11 +1250,66 @@ def _missed_word_band(essay_id: str, text: str) -> dict[str, Any] | None:
                 counted=counted,
                 high=high,
                 counter="words",
-                exclude_citations=bool(band.get("exclude_in_text_citations")),
+                exclude_citations=exclude_cites,
             )
             if decision["waive_word"] and not decision["document_still_fails"]:
                 return None
     return {"min": low, "max": high, "counted": counted}
+
+
+def _stored_cover_context(essay_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Non-sensitive cover fields from saved_pack or draft.json for Stage 9 cover matching."""
+    from essay_writer.brief.cover_spec import _cover_stored_title
+
+    saved_pack = load_state(essay_id).get("saved_pack")
+    cover_pack: dict[str, Any] = {}
+    stored_title = ""
+    if isinstance(saved_pack, dict):
+        for key in ("module_title", "title_page_fields", "programme"):
+            if key in saved_pack:
+                cover_pack[key] = saved_pack[key]
+        real_title = _cover_stored_title(saved_pack.get("title"))
+        if real_title:
+            stored_title = real_title
+            cover_pack["title"] = real_title
+        else:
+            real_assessment = _cover_stored_title(saved_pack.get("assessment"))
+            if real_assessment:
+                stored_title = real_assessment
+                cover_pack["assessment"] = real_assessment
+    if not stored_title:
+        draft_path = work_dir(essay_id) / "draft.json"
+        if draft_path.is_file():
+            try:
+                draft_obj = json.loads(draft_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                draft_obj = None
+            if isinstance(draft_obj, dict):
+                real_title = _cover_stored_title(draft_obj.get("title"))
+                if real_title:
+                    stored_title = real_title
+                    cover_pack["title"] = real_title
+    return cover_pack, {"title": stored_title, "word_count": {}}
+
+
+def _has_cover_title_line(text: str, module_id: str) -> bool:
+    """True when the opened cover carries a real title line before Word count: N."""
+    non_empty = [line.strip() for line in text.splitlines() if line.strip()]
+    wc_idx = next(
+        (idx for idx, line in enumerate(non_empty[:10]) if _COVER_WORD_COUNT.match(line)),
+        None,
+    )
+    if wc_idx is None:
+        return False
+    mod_cf = module_id.casefold()
+    for line in non_empty[:wc_idx]:
+        if cover_residue_line(line):
+            continue
+        if mod_cf and line.casefold() == mod_cf:
+            continue
+        if len(line.split()) >= 2:
+            return True
+    return False
 
 
 def _missed_cover_fields(essay_id: str, text: str) -> list[str]:
@@ -1101,18 +1330,25 @@ def _missed_cover_fields(essay_id: str, text: str) -> list[str]:
         and spec.get("programme") is not True
     ):
         return []
+    cover_pack, cover_report = _stored_cover_context(essay_id)
     lines = title_page_cover_lines(
         essay_id,
-        {},
-        {"title": "", "word_count": {}},
+        cover_pack,
+        cover_report,
     )
-    folded = text.casefold() if isinstance(text, str) else ""
+    raw_text = text if isinstance(text, str) else ""
+    folded = raw_text.casefold()
+    mod_id = str(record.get("module_code") or module_code(essay_id) or "")
     missed: list[str] = []
     seen: set[str] = set()
     for line in lines:
         if not isinstance(line, str) or not line.strip():
             continue
         if _cover_line_shown(folded, line):
+            continue
+        if line.strip().casefold() == "assignment title:" and _has_cover_title_line(
+            raw_text, mod_id
+        ):
             continue
         label = line.strip()
         if label.endswith(":"):
@@ -1147,7 +1383,13 @@ def _missed_diary_headings(essay_id: str, text: str) -> list[str]:
     return missed
 
 
-def engagement_misses(essay_id: str, text: str) -> dict[str, Any]:
+def engagement_misses(
+    essay_id: str,
+    text: str,
+    *,
+    body_text: str | None = None,
+    body_text_no_citations: str | None = None,
+) -> dict[str, Any]:
     """Parsed engagement asks the opened Word text does not meet.
 
     Word band, cover fields, and diary headings come from the parsers the
@@ -1156,7 +1398,12 @@ def engagement_misses(essay_id: str, text: str) -> dict[str, Any]:
     """
     submitted = text if isinstance(text, str) else ""
     missed: dict[str, Any] = {}
-    band = _missed_word_band(essay_id, submitted)
+    band = _missed_word_band(
+        essay_id,
+        submitted,
+        body_text=body_text,
+        body_text_no_citations=body_text_no_citations,
+    )
     if band:
         missed["word_band"] = band
     covers = _missed_cover_fields(essay_id, submitted)
@@ -1195,7 +1442,13 @@ def _engagement_reason(missed: dict[str, Any]) -> str:
     return "The opened Word file misses an engagement ask."
 
 
-def opened_word_gate(essay_id: str, text: str) -> dict[str, Any] | None:
+def opened_word_gate(
+    essay_id: str,
+    text: str,
+    *,
+    body_text: str | None = None,
+    body_text_no_citations: str | None = None,
+) -> dict[str, Any] | None:
     """Refuse a pass when the opened Word text misses the requirement list.
 
     This is the same assignment_gate check the writer save uses, plus the
@@ -1206,7 +1459,12 @@ def opened_word_gate(essay_id: str, text: str) -> dict[str, Any] | None:
     report = assignment_gate(essay_id, text, seat="eqr")
     if report.get("ok") is not True:
         return refuse("assignment-gate", str(report.get("reason") or ""), assignment=report)
-    missed = engagement_misses(essay_id, text if isinstance(text, str) else "")
+    missed = engagement_misses(
+        essay_id,
+        text if isinstance(text, str) else "",
+        body_text=body_text,
+        body_text_no_citations=body_text_no_citations,
+    )
     if not missed:
         return None
     return refuse("engagement", _engagement_reason(missed), engagement=missed)
@@ -1341,7 +1599,14 @@ def _check_stage9_word_gate(
             "References and citations checks the opened Word file. Nothing was recorded.",
             next="Open the Word file, then ask for this check again.",
         )
-    return opened_word_gate(essay_id, judged_word)
+    raw_body = opened.get("word_band_text")
+    raw_no_cites = opened.get("word_band_text_no_citations")
+    return opened_word_gate(
+        essay_id,
+        judged_word,
+        body_text=raw_body if isinstance(raw_body, str) else None,
+        body_text_no_citations=raw_no_cites if isinstance(raw_no_cites, str) else None,
+    )
 
 
 def _check_stage6_question_gate(
