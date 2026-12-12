@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import json
 import re
+import unicodedata
 from typing import Any
 
 from essay_writer.brief import assignment_gate as essay_assignment_gate
 from essay_writer.brief.assignment_gate import ask_content_words, ask_word_in_text
 from essay_writer.citations.not_in_sources import (
+    _lookup_kept,
     check_claims,
     gather_sources,
     load_text_for,
     read_gathered_text,
 )
 from essay_writer.citations.reference_line import annotation_notes, review_markdowns
+from essay_writer.citations.textutil import fold_name
 from essay_writer.research.resolvers import enrich_sources, field_provenance, find_opposing_point
+from essay_writer.research.saved_sources import abstract_lookup_fields, same_lookup_value
 from essay_writer.research.sources import canonical_doi
 from essay_writer.student_voice import say
 from essay_writer.word.essay_draft import ship_4a, ship_4b
@@ -51,6 +56,126 @@ GAP_FIELDS = ("pages", "doi", "accessed")
 CLARIFY_KEYS = ("objective", "background", "issues", "guidance")
 GATHERED_SET_CODE = "gathered-set"
 _SPACE = re.compile(r"\s+")
+_TITLE_TOKEN = re.compile(r"[a-z0-9]+|&")
+
+
+def _title_tokens(value: str) -> list[str]:
+    normalized = unicodedata.normalize("NFC", fold_name(value))
+    return _TITLE_TOKEN.findall(normalized.casefold())
+
+
+def _reconcilable_title(claimed: str, remembered: str) -> bool:
+    """True when claimed and remembered differ only in casing or harmless punctuation."""
+    left = _title_tokens(claimed)
+    right = _title_tokens(remembered)
+    return bool(left) and left == right
+
+
+def _doi_lookup_title(essay_id: str, raw_doi: str | None, locator: str) -> str | None:
+    """Stored lookup title for a canonical DOI verified in the gathered file text."""
+    target = canonical_doi(raw_doi)
+    if not essay_id or not target:
+        return None
+    try:
+        _kind, path = locator_target(essay_id, locator)
+    except ValueError:
+        return None
+    if path is None or not path.is_file():
+        return None
+    try:
+        folded_text = read_gathered_text(path, essay_id).casefold()
+    except ValueError:
+        return None
+    if target not in folded_text:
+        return None
+    search_path = work_dir(essay_id) / "search-results.json"
+    if search_path.is_file():
+        try:
+            stored = json.loads(search_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            stored = None
+        if isinstance(stored, dict):
+            for key in ("pdf_files", "abstract_files"):
+                rows = stored.get(key)
+                if not isinstance(rows, list):
+                    continue
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    if canonical_doi(row.get("doi")) != target:
+                        continue
+                    title = row.get("title")
+                    if isinstance(title, str) and title.strip():
+                        return title.strip()
+    research_state = load_state(essay_id).get("research") or {}
+    if isinstance(research_state, dict):
+        for depth in ("full", "summary"):
+            record = research_state.get(depth)
+            if not isinstance(record, dict):
+                continue
+            for prior in record.get("sources") or ():
+                if not isinstance(prior, dict):
+                    continue
+                if canonical_doi(prior.get("doi")) != target:
+                    continue
+                provenance = prior.get("field_sources")
+                if isinstance(provenance, dict) and provenance.get("title") == "lookup":
+                    title = prior.get("title")
+                    if isinstance(title, str) and title.strip():
+                        return title.strip()
+    return None
+
+
+def _reconcile_verified_lookup_sources(
+    essay_id: str,
+    sources: list[Any] | None,
+) -> list[Any] | None:
+    """Canonicalize harmless title punctuation/casing differences to verified lookup metadata."""
+    if not isinstance(sources, list):
+        return sources
+    reconciled: list[Any] = []
+    for raw in sources:
+        if not isinstance(raw, dict):
+            reconciled.append(raw)
+            continue
+        locator = raw.get("locator")
+        raw_title = raw.get("title")
+        if (
+            not isinstance(locator, str)
+            or not locator.strip()
+            or not isinstance(raw_title, str)
+            or not raw_title.strip()
+        ):
+            reconciled.append(raw)
+            continue
+        locator_key = locator.strip().replace("\\", "/")
+        lookup_kept = _lookup_kept(essay_id, locator)
+        abstract_kept = abstract_lookup_fields(essay_id, locator_key)
+        raw_doi = raw.get("doi")
+        raw_doi_text = raw_doi.strip() if isinstance(raw_doi, str) and raw_doi.strip() else None
+        remembered_doi = lookup_kept.get("doi") or abstract_kept.get("doi")
+        doi_conflict = bool(
+            raw_doi_text
+            and remembered_doi
+            and canonical_doi(raw_doi_text) != canonical_doi(remembered_doi)
+        )
+        if doi_conflict:
+            reconciled.append(raw)
+            continue
+        remembered_title = lookup_kept.get("title") or abstract_kept.get("title")
+        if remembered_title is None and raw_doi_text:
+            remembered_title = _doi_lookup_title(essay_id, raw_doi_text, locator_key)
+        if (
+            remembered_title
+            and not same_lookup_value("title", raw_title, remembered_title)
+            and _reconcilable_title(raw_title, remembered_title)
+        ):
+            updated = dict(raw)
+            updated["title"] = remembered_title
+            reconciled.append(updated)
+            continue
+        reconciled.append(raw)
+    return reconciled
 
 
 def parse_clarify(value: object) -> tuple[dict[str, object] | None, list[str]]:
@@ -520,13 +645,21 @@ def _prepare(
             excluded_issues[0]["reason"],
             issues=excluded_issues,
         )
-    kept, issues = gather_sources(essay_id, sources)
+    reconciled_sources = _reconcile_verified_lookup_sources(essay_id, sources)
+    kept, issues = gather_sources(essay_id, reconciled_sources)
     texts = {source["locator"]: load_text_for(source) for source in kept}
-    issues.extend(check_claims(kept, claims, texts, essay_id))
     if issues:
-        stubs, extra_texts, unopenable_ids = _failed_source_stubs(essay_id, sources, kept, texts)
+        stubs, extra_texts, unopenable_ids = _failed_source_stubs(
+            essay_id, reconciled_sources, kept, texts
+        )
         check_sources = [*kept, *stubs]
         check_texts = {**texts, **extra_texts}
+    else:
+        unopenable_ids = set()
+        check_sources = kept
+        check_texts = texts
+    issues.extend(check_claims(check_sources, claims, check_texts, essay_id))
+    if issues:
         check_sources, dropped_ids = collapse_same_work(check_sources, check_texts)
         notes, note_issues = annotation_notes(check_sources, sources, check_texts)
         issues.extend(note_issues)
@@ -717,7 +850,7 @@ def _run(
     tool: str,
     depth: str,
     essay_id: str,
-    topic: str,
+    topic: str | None,
     step: str | None,
     sources: list[Any] | None,
     claims: list[Any] | None,
@@ -732,19 +865,8 @@ def _run(
     id_error = sequence_write_error(essay_id)
     if id_error:
         return refuse("essay-id", id_error)
-    topic_error = _topic_error(topic)
-    if topic_error:
-        return refuse("topic", topic_error)
-    phase = phase_refusal(step)
-    if phase:
-        return phase
-
-    blocked = guard_write_door(work_dir(essay_id))
-    if blocked:
-        return blocked
     reuse_preview = (
-        depth == "full"
-        and step == SAVE
+        step == SAVE
         and sources is None
         and claims is None
         and reviews is None
@@ -752,6 +874,17 @@ def _run(
         and isinstance(previewFingerprint, str)
         and bool(previewFingerprint.strip())
     )
+    if topic is not None or not reuse_preview:
+        topic_error = _topic_error(topic)
+        if topic_error:
+            return refuse("topic", topic_error)
+    phase = phase_refusal(step)
+    if phase:
+        return phase
+
+    blocked = guard_write_door(work_dir(essay_id))
+    if blocked:
+        return blocked
     clarify = None
     if reuse_preview:
         assert isinstance(previewFingerprint, str)
@@ -759,19 +892,24 @@ def _run(
         if stored_draft is None:
             return refuse("preview", NO_MATCHING_DRAFT, step=SAVE)
         stored_payload = stored_draft["payload"]
-        if stored_payload.get("topic") != topic.strip():
+        stored_topic = stored_payload.get("topic")
+        if not isinstance(stored_topic, str) or not stored_topic.strip():
             return refuse("preview", NO_MATCHING_DRAFT, step=SAVE)
+        if topic is not None and stored_topic != topic.strip():
+            return refuse("preview", NO_MATCHING_DRAFT, step=SAVE)
+        effective_topic = stored_topic.strip()
         stored_shown = _stored_research(dict(stored_draft))
         if stored_shown is None:
             return refuse("preview", NO_MATCHING_DRAFT, step=SAVE)
-        clarify, errors = parse_clarify(stored_payload.get("clarify_context"))
-        if errors:
-            return refuse(
-                "clarify",
-                errors[0],
-                step=SAVE,
-                issues=[{"code": "clarify", "reason": item} for item in errors],
-            )
+        if depth == "full":
+            clarify, errors = parse_clarify(stored_payload.get("clarify_context"))
+            if errors:
+                return refuse(
+                    "clarify",
+                    errors[0],
+                    step=SAVE,
+                    issues=[{"code": "clarify", "reason": item} for item in errors],
+                )
         options, option_refusal = _door_options(
             essay_id,
             stored_payload.get("packs") if packs is None else packs,
@@ -793,7 +931,7 @@ def _run(
                 return refuse("preview", NO_MATCHING_DRAFT, step=SAVE)
         payload = dict(stored_payload)
         fingerprint = {
-            "topic": topic.strip(),
+            "topic": effective_topic,
             "sources": payload.get("sources") or [],
             "files": _current_files_hashes(essay_id, stored_shown["files"]),
         }
@@ -821,9 +959,12 @@ def _run(
             "referencing": "harvard",
             "same_arguments_required": True,
             **shown["preview"],
-            "clarify_context": clarify,
         }
+        if depth == "full":
+            body["clarify_context"] = clarify
     else:
+        assert isinstance(topic, str)
+        effective_topic = topic.strip()
         if depth == "full":
             clarify, errors = parse_clarify(clarify_context)
             if errors:
@@ -842,7 +983,7 @@ def _run(
             return option_refusal
         payload = _payload(
             essay_id,
-            topic,
+            effective_topic,
             sources,
             claims,
             depth,
@@ -852,7 +993,7 @@ def _run(
         )
         prepared, refusal = _prepare(
             essay_id,
-            topic,
+            effective_topic,
             sources,
             claims,
             options,
@@ -911,7 +1052,7 @@ def _run(
     state = load_state(essay_id)
     record = {
         "digest": ready["digest"],
-        "topic": topic.strip(),
+        "topic": effective_topic,
         "depth": depth,
         "sources": shown["sources"],
         "claims": shown["preview"]["claims"],
@@ -979,7 +1120,7 @@ def _run(
 @guard_damaged_records
 def essay_research_summary(
     essay_id: str,
-    topic: str,
+    topic: str | None = None,
     step: str | None = None,
     sources: list[Any] | None = None,
     claims: list[Any] | None = None,
@@ -1010,7 +1151,7 @@ def essay_research_summary(
 @guard_damaged_records
 def essay_research_full(
     essay_id: str,
-    topic: str,
+    topic: str | None = None,
     step: str | None = None,
     sources: list[Any] | None = None,
     claims: list[Any] | None = None,

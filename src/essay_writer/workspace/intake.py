@@ -22,8 +22,14 @@ from essay_writer.brief.vision import (
     photo_words_path,
     prepare_photo,
 )
+from essay_writer.citations.textutil import decode_stored_text
 from essay_writer.student_voice import say
-from essay_writer.word.docx_primitives import open_docx_safe
+from essay_writer.word.docx_primitives import (
+    MAX_DOCX_TABLE_CELLS,
+    MAX_DOCX_TEXT_CHARS,
+    open_docx_safe,
+    tc_text,
+)
 from essay_writer.workspace.confirm import (
     PREVIEW,
     SAVE,
@@ -34,6 +40,7 @@ from essay_writer.workspace.confirm import (
     refuse,
     save_draft,
 )
+from essay_writer.workspace.durable import replace_text
 from essay_writer.workspace.fingerprint import digest, dump, file_sha256
 from essay_writer.workspace.known_paths import guard_write_door
 from essay_writer.workspace.paths import (
@@ -214,10 +221,251 @@ def _unique(folder: Path, name: str) -> Path:
 
 
 MAX_INTAKE_TEXT_BYTES = 10 * 1024 * 1024
+MAX_INTAKE_PDF_BYTES = 20 * 1024 * 1024
 _MAX_INTAKE_HEADINGS = 40
 _MAX_INTAKE_HEADING_CHARS = 200
 _MAX_INTAKE_REFS = 60
 _MAX_INTAKE_REF_CHARS = 300
+_BRIEF_SUFFIXES = frozenset({".md", ".txt", ".docx", ".pdf"})
+_COURSE_CODE_TOKEN = re.compile(r"^[a-z]{2,6}\d{3,4}(?:[a-z]{2,8})?$")
+_BRIEF_EXCLUDED_MEMBERSHIP = (
+    ("policy", "brief"),
+    ("research", "brief"),
+    ("issue", "brief"),
+    ("evidence", "brief"),
+    ("technical", "brief"),
+    ("executive", "brief"),
+    ("data", "brief"),
+    ("fact", "brief"),
+    ("legal", "brief"),
+    ("case", "brief"),
+    ("amicus", "brief"),
+    ("practice", "brief"),
+)
+_BRIEF_EXCLUDED_ADJACENT = frozenset(
+    {
+        ("brief", "report"),
+        ("brief", "communication"),
+        ("brief", "review"),
+        ("brief", "history"),
+        ("brief", "overview"),
+        ("brief", "introduction"),
+    }
+)
+_BRIEF_CONTEXT_TOKENS = frozenset(
+    {
+        "assignment",
+        "assessment",
+        "coursework",
+        "module",
+        "essay",
+        "report",
+        "dissertation",
+        "project",
+        "task",
+        "cw",
+        "cw1",
+        "cw2",
+    }
+)
+_BRIEF_ALT_DOC_TOKENS = frozenset(
+    {"instructions", "specification", "spec", "guidelines", "prompt", "task"}
+)
+_BRIEF_HEADER_RE = re.compile(
+    r"(?im)(?:^|\b)(?:"
+    r"(?:assignment|assessment|coursework|module)\s+brief"
+    r"|module\s+(?:code|title)\s*(?::|\t| {2,})"
+    r"|module\s*:\s*[A-Z]{2,6}\d{3,4}"
+    r"|(?:assessment|assignment)(?:\s+type)?\s*(?::|\t| {2,})"
+    r"|^\s*(?:genre|format)\s*:\s*(?:essay|report|reflective\s+diary)\b"
+    r")"
+)
+_BRIEF_QUESTION_RE = re.compile(
+    r"(?im)(?:"
+    r"^\s*(?:assignment|essay|report)\s+(?:question|task|ask)\s*:"
+    r"|^\s*(?:question|task)\s*:\s*\S"
+    r"|^\s*(?:question|task)\s*:\s*$"
+    r"|^#{1,3}\s*(?:assignment\s+question|essay\s+question|report\s+question|"
+    r"assignment\s+task|question|task)\s*:?\s*$"
+    r")"
+)
+_BRIEF_WORD_SUBMISSION_RE = re.compile(
+    r"(?im)(?:"
+    r"\bword\s+(?:count|limit)\s*(?::|\t| {2,}|\n)"
+    r"|^#{1,3}\s*word\s+(?:count|limit)\b"
+    r"|\bsubmission\s+(?:date|deadline|details)\b"
+    r"|\blearning\s+outcomes?\b"
+    r"|\bhand[\s-]?in\s+date\b"
+    r")"
+)
+_BRIEF_RUBRIC_RE = re.compile(
+    r"(?im)(?:"
+    r"^#{0,3}\s*(?:mark\s+scheme|marking\s+(?:criteria|guidelines?|rubric|table)|"
+    r"assessment\s+criteria|rubric|section\s+weights?)\b"
+    r"|\b(?:1st|first|2:1|2:2|3rd|distinction|merit|pass)\s*\(\s*\d{1,3}\s*[-–]\s*\d{1,3}\s*%?\s*\)"
+    r")"
+)
+_PAPER_DOI_RE = re.compile(
+    r"(?i)(?:\bdoi\s*:\s*10\.\d{4,9}/|https?://(?:dx\.)?doi\.org/10\.\d{4,9}/|\b10\.\d{4,9}/[^\s]+)"
+)
+_PAPER_META_RE = re.compile(
+    r"(?im)(?:"
+    r"\bcorresponding\s+author\b"
+    r"|\bissn\b"
+    r"|\bplease\s+cite(?:\s+this\s+article)?\s+as\b"
+    r"|\breceived\b[^\n]{0,60}\baccepted\b"
+    r"|^\s*working\s+paper\b"
+    r")"
+)
+_PAPER_ABSTRACT_RE = re.compile(r"(?im)^#{0,3}\s*abstract\s*:?\s*$")
+_PAPER_REFS_RE = re.compile(r"(?im)^#{0,3}\s*(?:references|reference\s+list|bibliography)\s*:?\s*$")
+
+
+def _has_module_brief(module: str) -> bool:
+    folder = essay_dir(module)
+    if not folder.is_dir():
+        return False
+    return any((folder / name).is_file() for name in BRIEF_NAMES)
+
+
+def _is_brief_filename(name: str, module: str) -> bool:
+    tokens = re.findall(r"[a-z0-9]+", Path(name).stem.casefold())
+    if not tokens:
+        return False
+    token_set = set(tokens)
+    for left, right in _BRIEF_EXCLUDED_MEMBERSHIP:
+        if left in token_set and right in token_set:
+            return False
+    for pair in zip(tokens, tokens[1:], strict=False):
+        if pair in _BRIEF_EXCLUDED_ADJACENT:
+            return False
+    if tokens == ["brief"]:
+        return True
+    if "brief" in token_set:
+        if tokens[0] == "brief":
+            return True
+        folded_module = module.casefold()
+        if any(
+            token == folded_module
+            or token in _BRIEF_CONTEXT_TOKENS
+            or _COURSE_CODE_TOKEN.fullmatch(token)
+            for token in tokens
+        ):
+            return True
+    if token_set & {"assignment", "assessment", "coursework"} and token_set & _BRIEF_ALT_DOC_TOKENS:
+        return True
+    return False
+
+
+def _looks_like_research_paper(text: str) -> bool:
+    head = text[:2000]
+    if _PAPER_META_RE.search(head) or _PAPER_DOI_RE.search(head):
+        return True
+    return bool(_PAPER_ABSTRACT_RE.search(text) and _PAPER_REFS_RE.search(text))
+
+
+def _is_module_brief(path: Path, module: str, text: str) -> bool:
+    """True when a loose file is a module assignment brief rather than a research paper."""
+    if path.suffix.lower() not in _BRIEF_SUFFIXES:
+        return False
+    if not text or not text.strip():
+        return False
+    has_header = bool(_BRIEF_HEADER_RE.search(text))
+    has_question = bool(_BRIEF_QUESTION_RE.search(text))
+    has_word_sub = bool(_BRIEF_WORD_SUBMISSION_RE.search(text))
+    has_rubric = bool(_BRIEF_RUBRIC_RE.search(text))
+    marker_count = sum((has_header, has_question, has_word_sub, has_rubric))
+    is_paper = _looks_like_research_paper(text)
+    if _is_brief_filename(path.name, module):
+        return not (is_paper and marker_count < 2)
+    if is_paper:
+        return False
+    return marker_count >= 2 and (has_header or has_question)
+
+
+def _docx_brief_text(path: Path) -> str:
+    try:
+        document = open_docx_safe(path)
+    except (OSError, ValueError):
+        return ""
+    chunks: list[str] = []
+    total_chars = 0
+    for paragraph in document.paragraphs:
+        line = paragraph.text.strip()
+        if not line:
+            continue
+        chunks.append(line)
+        total_chars += len(line) + 1
+        if total_chars >= MAX_DOCX_TEXT_CHARS:
+            return "\n".join(chunks)[:MAX_DOCX_TEXT_CHARS]
+    cells_read = 0
+    for table in document.tables:
+        tbl = getattr(table, "_tbl", None)
+        if tbl is None:
+            continue
+        table_lines: list[str] = []
+        for tr in tbl.tr_lst:
+            row_cells: list[str] = []
+            seen_row: set[int] = set()
+            for tc in tr.tc_lst:
+                ident = id(tc)
+                if ident in seen_row:
+                    continue
+                seen_row.add(ident)
+                cells_read += 1
+                if cells_read > MAX_DOCX_TABLE_CELLS:
+                    break
+                cell = " ".join(part.strip() for part in tc_text(tc).splitlines() if part.strip())
+                if cell:
+                    row_cells.append(cell)
+            if row_cells:
+                table_lines.append("\t".join(row_cells))
+            if cells_read > MAX_DOCX_TABLE_CELLS:
+                break
+        if table_lines:
+            if chunks:
+                chunks.append("")
+            for row_line in table_lines:
+                chunks.append(row_line)
+                total_chars += len(row_line) + 1
+                if total_chars >= MAX_DOCX_TEXT_CHARS:
+                    return "\n".join(chunks)[:MAX_DOCX_TEXT_CHARS]
+        if cells_read > MAX_DOCX_TABLE_CELLS:
+            break
+    return "\n".join(chunks)
+
+
+def _extract_brief_text(path: Path) -> str:
+    """Read-only text extraction for supported brief formats (.md, .txt, .docx, .pdf)."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return ""
+    except OSError:
+        return ""
+    suffix = path.suffix.lower()
+    if suffix in {".md", ".txt"}:
+        try:
+            if path.stat().st_size > MAX_INTAKE_TEXT_BYTES:
+                return ""
+            raw = decode_stored_text(path.read_bytes())
+        except (OSError, UnicodeDecodeError, ValueError):
+            return ""
+        return raw.replace("\r\n", "\n").replace("\r", "\n")
+    if suffix == ".docx":
+        return _docx_brief_text(path)
+    if suffix == ".pdf":
+        from essay_writer.citations import cite_open
+
+        try:
+            if path.stat().st_size > MAX_INTAKE_PDF_BYTES:
+                return ""
+            data = path.read_bytes()
+        except OSError:
+            return ""
+        pages = cite_open._page_texts(data)
+        cleaned = [page.replace("\r\n", "\n").replace("\r", "\n").strip() for page in pages]
+        return "\n\n".join(page for page in cleaned if page)
+    return ""
 
 
 def _docx_parts(path: Path) -> tuple[list[str], list[str]]:
@@ -439,7 +687,7 @@ def _summary(
 
 
 def _text_paragraphs(path: Path) -> tuple[list[str], list[str]]:
-    """Headings and paragraphs. Markdown and text count the same way as Word."""
+    """Headings and paragraphs. Markdown, text, and PDF count the same way as Word."""
     if path.suffix.lower() == ".docx":
         return _docx_parts(path)
     if path.suffix.lower() in {".md", ".txt", ".csv"}:
@@ -448,6 +696,12 @@ def _text_paragraphs(path: Path) -> tuple[list[str], list[str]]:
                 return [], []
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
+            return [], []
+        paragraphs = [line.strip() for line in text.splitlines() if line.strip()]
+        return [], paragraphs
+    if path.suffix.lower() == ".pdf":
+        text = _extract_brief_text(path)
+        if not text:
             return [], []
         paragraphs = [line.strip() for line in text.splitlines() if line.strip()]
         return [], paragraphs
@@ -462,10 +716,23 @@ def _against_module(path: Path, module: str) -> dict[str, Any]:
     latest_path = _output_path(module, number) if number else None
     if latest_path is not None and path.suffix.lower() == ".docx":
         latest_headings, latest_paragraphs = _docx_parts(latest_path)
+    brief_target: str | None = None
+    brief_text: str | None = None
+    keep_original_upload = False
     if path.name.lower() in BRIEF_NAMES:
         kind = "brief"
+        brief_target = path.name
     elif path.suffix.lower() == ".docx" and _is_rewrite(paragraphs, latest_paragraphs):
         kind = "output"
+    elif path.suffix.lower() in _BRIEF_SUFFIXES and not _has_module_brief(module):
+        extracted = _extract_brief_text(path)
+        if _is_module_brief(path, module, extracted):
+            kind = "brief"
+            brief_target = "brief.md"
+            brief_text = extracted if extracted.endswith("\n") else extracted + "\n"
+            keep_original_upload = path.suffix.lower() in {".docx", ".pdf"}
+        else:
+            kind = "supporting"
     else:
         kind = "supporting"
     summary = _summary(
@@ -478,7 +745,15 @@ def _against_module(path: Path, module: str) -> dict[str, Any]:
         file_sha256(path),
         latest_path,
     )
-    return {"kind": kind, "summary": summary, "paragraphs": paragraphs, "latest_path": latest_path}
+    return {
+        "kind": kind,
+        "summary": summary,
+        "paragraphs": paragraphs,
+        "latest_path": latest_path,
+        "brief_target": brief_target,
+        "brief_text": brief_text,
+        "keep_original_upload": keep_original_upload,
+    }
 
 
 def _module_rows() -> list[dict[str, str]]:
@@ -881,11 +1156,9 @@ def essay_intake(
         return phase
     confirm_phase = step if isinstance(step, str) else ""
 
-    targets = [
-        unassigned_dir(),
-        uploads_dir(module) if isinstance(module, str) and module.strip() else unassigned_dir(),
-    ]
-    if isinstance(module, str) and module.strip():
+    targets = [unassigned_dir()]
+    if isinstance(module, str) and module.strip() and essay_id_error(module) is None:
+        targets.append(uploads_dir(module))
         targets.append(essay_dir(module))
     blocked = guard_write_door(*targets)
     if blocked:
@@ -1027,11 +1300,12 @@ def _file_named(
         parent, child = None, None
     child_id = sequence_id(module, child) if child else None
     parent_id = sequence_id(module, parent) if parent else None
+    brief_target = classified.get("brief_target") or path.name
     if next_text is None:
         if kind == "brief":
             next_text = (
                 f"I'll file this as the brief for {module} at "
-                f"Essay-writer/{module}/{path.name}. "
+                f"Essay-writer/{module}/{brief_target}. "
                 "Say yes and I'll move it. Nothing is written until then."
             )
         elif kind == "supporting":
@@ -1078,6 +1352,9 @@ def _file_named(
         "latest_docx": latest_sha,
         "parent_tree": parent_tree_pin(module, parent) if parent is not None else [],
     }
+    if kind == "brief":
+        fingerprint["brief_target"] = brief_target
+        fingerprint["has_brief"] = _has_module_brief(module)
     body = _draft_body(
         path,
         module,
@@ -1107,16 +1384,47 @@ def _file_named(
         if kind == "brief":
             dest_dir = essay_dir(module)
             dest_dir.mkdir(parents=True, exist_ok=True)
-            dest = dest_dir / path.name
-            if dest.exists() and dest.resolve() != path.resolve():
-                dest.unlink()
-            if dest.resolve() != path.resolve():
-                shutil.move(str(path), str(dest))
+            try:
+                dest = confine(dest_dir, str(brief_target))
+            except ValueError as exc:
+                return refuse("intake", str(exc))
+            exact_brief = path.name.lower() in BRIEF_NAMES
+            brief_text = classified.get("brief_text")
+            if not exact_brief and isinstance(brief_text, str):
+                if dest.is_symlink() or _has_module_brief(module):
+                    return refuse(
+                        "preview",
+                        "A brief already exists on this module. Fresh preview required.",
+                        step=SAVE,
+                    )
+                replace_text(dest, brief_text, mkdir=True)
+                if classified.get("keep_original_upload"):
+                    upload_dir = uploads_dir(module)
+                    upload_dir.mkdir(parents=True, exist_ok=True)
+                    upload_dest = _unique(upload_dir, path.name)
+                    try:
+                        shutil.move(str(path), str(upload_dest))
+                    except OSError:
+                        dest.unlink(missing_ok=True)
+                        raise
+                    body["original_path"] = f"uploads/{module}/{upload_dest.name}"
+                elif dest.resolve() != path.resolve():
+                    path.unlink()
+            else:
+                if dest.exists() and dest.resolve() != path.resolve():
+                    dest.unlink()
+                if dest.resolve() != path.resolve():
+                    shutil.move(str(path), str(dest))
             body["path"] = f"Essay-writer/{module}/{dest.name}"
+            body["brief_path"] = f"Essay-writer/{module}/{dest.name}"
             from essay_writer.research.databases import remember_databases
 
             body["databases"] = remember_databases(module)
-            body["next"] = say(f"I've filed the brief on {module}.")
+            body["next"] = say(
+                f"I've filed the brief on {module} at Essay-writer/{module}/{dest.name}."
+                if not exact_brief
+                else f"I've filed the brief on {module}."
+            )
         else:
             dest_dir = uploads_dir(module)
             dest_dir.mkdir(parents=True, exist_ok=True)
