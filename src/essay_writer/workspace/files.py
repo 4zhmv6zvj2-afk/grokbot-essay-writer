@@ -105,7 +105,15 @@ def _resolve_page_image_locator(
         )
     raw = locator.strip().replace("\\", "/")
     if "\x00" in raw:
-        return None, "", refuse("files", "That PDF locator is not a valid file path.")
+        return (
+            None,
+            "",
+            refuse(
+                "files",
+                "That PDF locator is not a valid file path.",
+                next="Name a PDF file from this essay.",
+            ),
+        )
     if raw.startswith("/") or raw.startswith("~") or _WINDOWS_DRIVE.match(raw):
         return (
             None,
@@ -128,34 +136,98 @@ def _resolve_page_image_locator(
             ),
         )
     if any(part.startswith(".") for part in parts):
-        return None, "", refuse("files", "Hidden file paths are not allowed.")
+        return (
+            None,
+            "",
+            refuse(
+                "files",
+                "Hidden file paths are not allowed.",
+                next="Name a PDF file from this essay.",
+            ),
+        )
 
     lowered = raw.casefold()
     if "samples-study" in lowered or lowered.startswith("docs/"):
-        return None, "", refuse("files", "That file is not in this essay.")
+        return (
+            None,
+            "",
+            refuse(
+                "files",
+                "That file is not in this essay.",
+                next="Name a PDF file from this essay.",
+            ),
+        )
 
     mod = module_code(essay_id)
     base: Path
     rel_inside: str
     if parts[0] == "uploads":
         if len(parts) < 3:
-            return None, "", refuse("files", "That PDF is not in this essay.")
+            return (
+                None,
+                "",
+                refuse(
+                    "files",
+                    "That PDF is not in this essay.",
+                    next="Name a PDF file from this essay.",
+                ),
+            )
         if parts[1] != mod:
-            return None, "", refuse("cross-essay", "That file belongs to a different essay.")
+            return (
+                None,
+                "",
+                refuse(
+                    "cross-essay",
+                    "That file belongs to a different essay.",
+                    next="Name a PDF file from this essay.",
+                ),
+            )
         base = uploads_dir(essay_id)
         rel_inside = "/".join(parts[2:])
     elif parts[0] == "kb1":
         if len(parts) < 3:
-            return None, "", refuse("files", "That PDF is not in this essay.")
+            return (
+                None,
+                "",
+                refuse(
+                    "files",
+                    "That PDF is not in this essay.",
+                    next="Name a PDF file from this essay.",
+                ),
+            )
         if parts[1] != mod:
-            return None, "", refuse("cross-essay", "That file belongs to a different essay.")
+            return (
+                None,
+                "",
+                refuse(
+                    "cross-essay",
+                    "That file belongs to a different essay.",
+                    next="Name a PDF file from this essay.",
+                ),
+            )
         base = kb1_module_dir(essay_id)
         rel_inside = "/".join(parts[2:])
     elif parts[0] == "Essay-writer":
         if len(parts) < 4:
-            return None, "", refuse("files", "That PDF is not in this essay.")
+            return (
+                None,
+                "",
+                refuse(
+                    "files",
+                    "That PDF is not in this essay.",
+                    next="Name a PDF file from this essay.",
+                ),
+            )
         if parts[1] != mod:
-            return None, "", refuse("cross-essay", "That file belongs to a different essay.")
+            return (
+                None,
+                "",
+                refuse(
+                    "cross-essay",
+                    "That file belongs to a different essay.",
+                    next="Name a PDF file from this essay.",
+                ),
+            )
         if parts[2] == "kb1":
             base = essay_dir(essay_id) / "kb1"
             rel_inside = "/".join(parts[3:])
@@ -168,20 +240,44 @@ def _resolve_page_image_locator(
             base = work_dir(essay_id)
             rel_inside = "/".join(parts[4:])
         else:
-            return None, "", refuse("cross-essay", "That file is not in this essay.")
+            return (
+                None,
+                "",
+                refuse(
+                    "cross-essay",
+                    "That file is not in this essay.",
+                    next="Name a PDF file from this essay.",
+                ),
+            )
     else:
         base = uploads_dir(essay_id)
         rel_inside = "/".join(parts)
 
     raw_candidate = base.joinpath(*rel_inside.split("/"))
     if _has_symlink_component(raw_candidate, base):
-        return None, "", refuse("files", "That file is not in this essay.")
+        return (
+            None,
+            "",
+            refuse(
+                "files",
+                "That file is not in this essay.",
+                next="Name a PDF file from this essay.",
+            ),
+        )
     try:
         target = confine(base, rel_inside)
     except ValueError as exc:
         return None, "", refuse("cross-essay" if "escape" in str(exc) else "files", str(exc))
     if target.is_symlink() or target.name.casefold() in _EXCLUDED_FILES:
-        return None, "", refuse("files", "That file is not in this essay.")
+        return (
+            None,
+            "",
+            refuse(
+                "files",
+                "That file is not in this essay.",
+                next="Name a PDF file from this essay.",
+            ),
+        )
     if not target.is_file():
         return (
             None,
@@ -274,7 +370,11 @@ def _render_pdf_page_image(
     """Render one requested PDF page to a cached PNG under work_dir(essay_id)/page-images/."""
     target, safe_stem, loc_error = _resolve_page_image_locator(essay_id, locator)
     if loc_error is not None or target is None:
-        return loc_error or refuse("files", "That PDF is not in this essay.")
+        return loc_error or refuse(
+            "files",
+            "That PDF is not in this essay.",
+            next="Name a PDF file from this essay.",
+        )
 
     if page is None or isinstance(page, bool) or not isinstance(page, int):
         return refuse(
@@ -289,6 +389,7 @@ def _render_pdf_page_image(
         return refuse(
             "files",
             f"dpi must be a whole number between {MIN_PAGE_IMAGE_DPI} and {MAX_PAGE_IMAGE_DPI}.",
+            next=f"Choose a whole-number dpi between {MIN_PAGE_IMAGE_DPI} and {MAX_PAGE_IMAGE_DPI}, or omit dpi to use {DEFAULT_PAGE_IMAGE_DPI}.",
         )
     elif dpi < MIN_PAGE_IMAGE_DPI or dpi > MAX_PAGE_IMAGE_DPI:
         return refuse(
@@ -307,9 +408,17 @@ def _render_pdf_page_image(
     try:
         st = target.stat()
     except OSError:
-        return refuse("files", "I could not read that PDF file.")
+        return refuse(
+            "files",
+            "I could not read that PDF file.",
+            next="Try another PDF file from this essay.",
+        )
     if st.st_size > MAX_PAGE_IMAGE_PDF_BYTES:
-        return refuse("files", "That PDF is too large to render as a page photo.")
+        return refuse(
+            "files",
+            "That PDF is too large to render as a page photo.",
+            next="Try a smaller PDF file from this essay.",
+        )
 
     source_locator = relative(target)
     png_path = out_dir / f"{safe_stem}-p{page}.png"
@@ -357,14 +466,22 @@ def _render_pdf_page_image(
     try:
         data = target.read_bytes()
     except OSError:
-        return refuse("files", "I could not read that PDF file.")
+        return refuse(
+            "files",
+            "I could not read that PDF file.",
+            next="Try another PDF file from this essay.",
+        )
 
     doc = None
     try:
         doc = pdfium.PdfDocument(data)
         page_count = len(doc)
         if page_count < 1:
-            return refuse("files", "That PDF has no pages to render.")
+            return refuse(
+                "files",
+                "That PDF has no pages to render.",
+                next="Choose another PDF file from this essay.",
+            )
         if page < 1 or page > page_count:
             plural = "page" if page_count == 1 else "pages"
             return refuse(
@@ -377,7 +494,11 @@ def _render_pdf_page_image(
         try:
             pt_w, pt_h = pdf_page.get_size()
             if pt_w <= 0 or pt_h <= 0:
-                return refuse("files", "That PDF page could not be rendered.")
+                return refuse(
+                    "files",
+                    "That PDF page could not be rendered.",
+                    next="Choose another page or PDF file from this essay.",
+                )
             scale = resolved_dpi / 72.0
             est_w = pt_w * scale
             est_h = pt_h * scale
@@ -399,7 +520,11 @@ def _render_pdf_page_image(
         finally:
             pdf_page.close()
     except Exception:
-        return refuse("files", "I could not open that PDF to render a page photo.")
+        return refuse(
+            "files",
+            "I could not open that PDF to render a page photo.",
+            next="Try another PDF file from this essay.",
+        )
     finally:
         if doc is not None:
             doc.close()
@@ -407,7 +532,11 @@ def _render_pdf_page_image(
     try:
         png_bytes = _encode_png(width, height, raw, stride, mode)
     except ValueError:
-        return refuse("files", "I could not encode that PDF page as a PNG photo.")
+        return refuse(
+            "files",
+            "I could not encode that PDF page as a PNG photo.",
+            next="Try another page or PDF file from this essay.",
+        )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     replace_bytes(png_path, png_bytes)

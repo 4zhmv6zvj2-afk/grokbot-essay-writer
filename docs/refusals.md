@@ -52,11 +52,12 @@ The where column is a file name. The test owns the codes.
 | version | I couldn't finish the new sequence, so I didn't keep a partial copy. Say if you want me to try again. | refuse | The reason sentence names the next step. | intake.py |
 | repo-not-save | The code checkout is not a student save. | refuse | The reason sentence names the next step. | known_paths.py |
 | essay-id | (built at the tool) | refuse | The reason sentence names the next step. | files.py |
-| files | action must be list or read | refuse | Send action as list or read. | files.py |
+| files | action must be list, read, or page_image | refuse | Send action as list, read, or page_image. | files.py |
 | files | kind must be upload or brief | refuse | The reason sentence names the next step. | files.py |
 | files | read needs the file name inside this essay | refuse | The reason sentence names the next step. | files.py |
 | files | brief read only opens brief.md, brief.txt, or brief.docx | refuse | The reason sentence names the next step. | files.py |
 | files | that file is not in this essay | refuse | The reason sentence names the next step. | files.py |
+| cross-essay | (built at the tool) | refuse | Name a PDF file from this essay. | files.py |
 | invented | Do not invent a student folder path. | refuse | Name a folder you chose. I will not invent one. | files.py |
 | snapshot-corrupt | (built at the tool) | refuse | The reason sentence names the next step. | pack_backup.py |
 | snapshot-missing | (built at the tool) | refuse | The reason sentence names the next step. | pack_backup.py |
@@ -95,6 +96,7 @@ The where column is a file name. The test owns the codes.
 | delete | I could not remove every named file. The essay workspace was left in place. | refuse | The reason sentence names the next step. | projects.py |
 | stage | (built at the tool) | refuse | The reason sentence names the next step. | projects.py |
 | version | I couldn't finish the new sequence, so I didn't keep a partial copy. Say if you want me to try again. | refuse | The reason sentence names the next step. | projects.py |
+| preview | (built at the tool) | refuse | Ask me to show this step again, then save. | projects.py |
 | delete | Each path must be a Word file or a zip on your computer. Nothing was removed. | refuse | Name a Word file or a zip on this computer. | projects.py |
 | misses | (built at the tool) | refuse | The reason sentence names the next step. | research.py |
 | essay-id | (built at the tool) | refuse | The reason sentence names the next step. | research.py |
@@ -127,6 +129,7 @@ The where column is a file name. The test owns the codes.
 | papers | choice must be keep, drop, or replace. | refuse | Send keep, drop, or replace. | new_version.py |
 | papers | This sequence has no saved papers to keep, drop, or replace. | refuse | The reason sentence names the next step. | new_version.py |
 | papers | That paper is not on this sequence. | refuse | Choose a paper that is on this sequence. | new_version.py |
+| version | Send a starting step from 1 to 10, including annotated-bibliography and critical-review. | refuse | Choose Step 1 or an available step from this version. | new_version.py |
 | setup | The file-work program stays where it is already installed. This step does not install it, and it does not install it on the Mac. Set up again without asking me to install it. | refuse | The reason sentence names the next step. | setup.py |
 | setup | Save both folders on the cloud computer, or both on this computer. A split between the two is refused. | refuse | The reason sentence names the next step. | setup.py |
 | setup | The Unpaywall email is not usable. Skip it, or give an email address. The value is not repeated here. | refuse | The reason sentence names the next step. | setup.py |
