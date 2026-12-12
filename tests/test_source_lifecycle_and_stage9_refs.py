@@ -18,6 +18,7 @@ Covers four coupled lifecycle bugs:
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 from docx import Document
@@ -25,6 +26,7 @@ from helpers import ESSAY, open_sequence, write_upload
 
 from essay_writer.citations.harvard import _field
 from essay_writer.citations.harvard_ref_check import (
+    _parse_citation_ids,
     clear_reference_findings,
     reference_sources,
     sources_the_file_accounts_for,
@@ -699,3 +701,16 @@ def test_receive_sources_preserves_populated_fields_and_rejects_unverified_model
     presented = load_citation_list(seq)["entries"][0]
     assert presented["usable"] is True, presented
     assert presented["conflict"] == ""
+
+
+def test_parse_citation_ids_handles_escaped_quotes_and_unclosed_backslashes_linearly() -> None:
+    """_parse_citation_ids unescapes quoted tokens and avoids ReDoS on unclosed escapes."""
+    instr = r'CITATION "doi:10.1000/\"quoted\"\\id" \p 12 \m "src-2" \l 1033'
+    assert _parse_citation_ids(instr) == [r'doi:10.1000/"quoted"\id', "src-2"]
+
+    unclosed_bare = '"' + r"\!" * 40
+    unclosed_citation = "CITATION " + unclosed_bare
+    started = time.perf_counter()
+    assert _parse_citation_ids(unclosed_bare) == []
+    assert _parse_citation_ids(unclosed_citation) == [unclosed_bare]
+    assert time.perf_counter() - started < 0.5
