@@ -179,7 +179,7 @@ def test_family_names_pages_organisation_and_a_missing_year() -> None:
     assert in_text([{"source_id": "one", "page": "31-32"}], sources) == "(Khan, 2021, pp. 31-32)"
     assert "(Alpha et al." not in reference_list(["four"], sources)[0]
     assert (
-        "Ann Alpha and Bea Beta and Cal Gamma and Dee Delta (2020)"
+        "Alpha, A., Beta, B., Gamma, C. and Delta, D. (2020)"
         in reference_list(["four"], sources)[0]
     )
     assert reference_list(["missing"], sources) == [reference_line({**missing, "year": "no date"})]
@@ -1373,16 +1373,16 @@ def test_okavango_reference_list_sorts_untitled_authors_by_title() -> None:
 def test_lookup_works_render_in_fixture_order() -> None:
     expected = {
         "lookup-official-fields-v1": [
-            "Ada Lovelace (2019) Open lane under a named limit. Available at: doi:10.1000/oa-full.",
+            "Lovelace, A. (2019) Open lane under a named limit. Available at: doi:10.1000/oa-full.",
             "A note with no address (2020).",
-            "Mary Jackson (2018) A work with a file and no open page. Available at: doi:10.1000/oa-notitle.",
-            "Grace Hopper (2021) 'Consensus lane with a journal line', Journal of Lanes, 4, pp. 12-18. Available at: doi:10.1000/cs-full.",
+            "Jackson, M. (2018) A work with a file and no open page. Available at: doi:10.1000/oa-notitle.",
+            "Hopper, G. (2021) 'Consensus lane with a journal line', Journal of Lanes, 4, pp. 12-18. Available at: doi:10.1000/cs-full.",
             "Consensus paper with a title only (no date).",
         ],
         "lookup-abstract-paywall-v1": [
-            "Ada Lovelace (2019) Corridor capacity under a named constraint. Available at: doi:10.1000/kept-oa.",
+            "Lovelace, A. (2019) Corridor capacity under a named constraint. Available at: doi:10.1000/kept-oa.",
             "A note with no name (2020).",
-            "Grace Hopper (2021) Consensus paper kept from the look-up. Available at: doi:10.1000/kept-cs.",
+            "Hopper, G. (2021) Consensus paper kept from the look-up. Available at: doi:10.1000/kept-cs.",
             "Consensus paper with a title only (no date).",
         ],
     }
