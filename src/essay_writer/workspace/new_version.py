@@ -19,7 +19,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from essay_writer.research.sources import TOKEN_MIN, token_overlap
+from essay_writer.research.sources import TOKEN_MIN, canonical_doi, same_source, token_overlap
 from essay_writer.workspace.confirm import refuse
 from essay_writer.workspace.known_paths import refuse_repo_write
 from essay_writer.workspace.paths import confine, sequence_write_error, work_dir, workspace_root
@@ -249,9 +249,80 @@ def attach_stage_roll(body: dict[str, Any], essay_id: str, stage: str) -> None:
     }
 
 
+def _norm_locator(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    cleaned = value.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/").casefold()
+
+
+def _source_matches_paper(row: dict[str, Any], paper: dict[str, Any]) -> bool:
+    probe = _as_source(paper)
+    paper_loc = _norm_locator(probe.get("path") or probe.get("locator"))
+    if paper_loc and not probe.get("locator"):
+        probe["locator"] = paper_loc
+    row_doi = canonical_doi(row.get("doi"))
+    paper_doi = canonical_doi(probe.get("doi"))
+    if row_doi and paper_doi and row_doi != paper_doi:
+        return False
+    if same_source(row, probe):
+        return True
+    row_loc = _norm_locator(row.get("locator") or row.get("path"))
+    if paper_loc and row_loc and paper_loc == row_loc:
+        return True
+    return _same_paper(row, probe)
+
+
+def _prune_research_state(essay_id: str, paper: dict[str, Any]) -> None:
+    """Remove the dropped or replaced paper from this sequence's state.json research lists."""
+    state_path = work_dir(essay_id) / "state.json"
+    if not state_path.is_file():
+        return
+    from essay_writer.workspace.state import load_state, save_state
+
+    state = load_state(essay_id)
+    research = state.get("research") if isinstance(state, dict) else None
+    if not isinstance(research, dict):
+        return
+    paper_loc = _norm_locator(paper.get("path") or paper.get("locator"))
+    changed = False
+    for depth in ("summary", "full"):
+        record = research.get(depth)
+        if not isinstance(record, dict):
+            continue
+        sources = record.get("sources")
+        if isinstance(sources, list):
+            kept_sources = [
+                item
+                for item in sources
+                if not (isinstance(item, dict) and _source_matches_paper(item, paper))
+            ]
+            if len(kept_sources) != len(sources):
+                record["sources"] = kept_sources
+                changed = True
+        files = record.get("files")
+        if isinstance(files, list) and paper_loc:
+            kept_files = [
+                item
+                for item in files
+                if not (
+                    isinstance(item, dict)
+                    and _norm_locator(item.get("locator") or item.get("path")) == paper_loc
+                )
+            ]
+            if len(kept_files) != len(files):
+                record["files"] = kept_files
+                changed = True
+    if changed:
+        save_state(essay_id, state)
+
+
 def _unlist(essay_id: str, paper: dict[str, Any]) -> None:
-    """Take the paper off the download list. Do not delete the file."""
+    """Take the paper off the child sequence's lists. Do not delete the shared PDF."""
     from essay_writer.research.download_state import load_download_state, save_download_state
+    from essay_writer.research.saved_sources import prune_dropped_source
 
     state = load_download_state(essay_id)
     state["papers"] = [
@@ -260,6 +331,8 @@ def _unlist(essay_id: str, paper: dict[str, Any]) -> None:
         if isinstance(item, dict) and not _same_paper(item, paper)
     ]
     save_download_state(essay_id, state)
+    prune_dropped_source(essay_id, paper)
+    _prune_research_state(essay_id, paper)
 
 
 def _file_still_there(paper: dict[str, Any]) -> bool:
