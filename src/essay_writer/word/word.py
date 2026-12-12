@@ -1139,7 +1139,10 @@ def _evaluate_word_gates(
     import essay_writer.word.gates as gates
     from essay_writer.word.review import eqr_verdict
 
-    gate_report = gates.evaluate_gates(essay_id, validated_pack)
+    try:
+        gate_report = gates.evaluate_gates(essay_id, validated_pack, span_renderer=_span_in_text)
+    except TypeError:
+        gate_report = gates.evaluate_gates(essay_id, validated_pack)
     body["gates"] = {"passed": gate_report["passed"], "gates": gate_report["gates"]}
     body["plagiarism"] = gate_report["plagiarism"]
     flagged = gate_report.get("questionable_citations")
@@ -1853,6 +1856,7 @@ def _sync_rendered_word_count(
             draft_record,
             render_sources,
             exclude_citations=exclude_cites,
+            span_renderer=_span_in_text,
         )
     except ValueError:
         return
@@ -1945,6 +1949,7 @@ def render_word(
         prepared,
         cited_ids,
         exclude_citations=excl is True,
+        span_renderer=_span_in_text,
     )
 
     raw_layout = requirements.get("page_layout")
