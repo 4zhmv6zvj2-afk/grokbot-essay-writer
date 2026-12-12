@@ -5,6 +5,7 @@ No test downloads Python: uv is faked, and the exec is captured.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 from pathlib import Path
@@ -254,9 +255,9 @@ def test_vendored_core_matches_its_manifest() -> None:
     manifest = json.loads((vendor / "VENDOR.json").read_text(encoding="utf-8"))
     digest = hashlib.sha256((vendor / "python_mcp_bootstrap.py").read_bytes()).hexdigest()
     assert manifest["name"] == "python-mcp-bootstrap"
-    assert manifest["version"] == "0.3.1"
-    assert manifest["tag"] == "v0.3.1"
-    assert manifest["commit"].startswith("b8bb743")
+    assert manifest["version"] == "0.3.4"
+    assert manifest["tag"] == "v0.3.4"
+    assert manifest["commit"].startswith("0fcc374")
     assert manifest["sha256"] == digest
     assert "local_patch" not in manifest
 
@@ -330,13 +331,25 @@ def test_missing_requirements_file_fails_closed_without_an_unpinned_install(tmp_
     )
     report = json.loads(capsys.readouterr().out)
     assert code == 5
-    assert report["reason"] == "build_requirements_failed"
-    assert report["steps"][-1]["returncode"] == 1
-    assert "requirements-runtime.txt is missing" in report["steps"][-1]["stderr"]
+    assert report["reason"] == "runtime_requirements_failed"
+    assert "requirements-runtime.txt" in report["detail"]
+    assert commands == []
     joined = [" ".join(command) for command in commands]
     python = str(boot.venv_python(tmp_path))
     assert not any(f"pip install --python {python} --no-deps" in line for line in joined)
     assert not any(f"pip install --python {python} -e ." in line for line in joined)
+
+    # The adapter's _guarded_run remains defense-in-depth if a requirements file disappears mid-run.
+    guarded = boot._guarded_run(_ok_runner(commands))
+    guarded_result = guarded(
+        ["/fake/uv", "pip", "install", "--require-hashes", "-r", "requirements-build.txt"],
+        tmp_path,
+        {},
+        60,
+    )
+    assert guarded_result["returncode"] == 1
+    assert "requirements-runtime.txt is missing" in guarded_result["stderr"]
+    assert commands == []
 
 
 def test_failed_requirement_hash_install_stops_before_the_project(tmp_path, capsys):
@@ -423,8 +436,8 @@ def test_handoff_preserves_double_dash_boundary_across_reexec(tmp_path, monkeypa
     assert seen == [["--python", "/evil/python"]]
 
 
-def test_v031_credential_redaction_masks_headers_tokens_and_split_flags():
-    """The v0.3.1 core redacts cookies, JSON auth headers, CamelCase keys, and split flags."""
+def test_credential_redaction_masks_headers_tokens_and_split_flags():
+    """The v0.3.4 core redacts cookies, JSON auth headers, CamelCase keys, and split flags."""
     from essay_writer._vendor import python_mcp_bootstrap as core
 
     redacted_cookie = core._redact("Cookie: session=secret")
@@ -453,3 +466,58 @@ def test_bootstrap_spec_requires_build_requirements_and_no_build_isolation() -> 
         encoding="utf-8"
     )
     assert "--seed" not in vendor_core
+
+
+def test_bootstrap_modules_stay_python_3_9_compatible_and_report_python_too_old(
+    tmp_path, capsys
+) -> None:
+    """Both vendored core and adapter stay Python 3.9-parseable and cleanly report python_too_old."""
+    repo = Path(__file__).resolve().parents[1]
+    vendor_path = repo / "src" / "essay_writer" / "_vendor" / "python_mcp_bootstrap.py"
+    adapter_path = repo / "src" / "essay_writer" / "install" / "python_bootstrap.py"
+
+    vendor_tree = ast.parse(
+        vendor_path.read_text(encoding="utf-8"),
+        filename=str(vendor_path),
+        feature_version=(3, 9),
+    )
+    ast.parse(
+        adapter_path.read_text(encoding="utf-8"),
+        filename=str(adapter_path),
+        feature_version=(3, 9),
+    )
+
+    for node in ast.walk(vendor_tree):
+        if isinstance(node, ast.ClassDef):
+            for decorator in node.decorator_list:
+                if (
+                    isinstance(decorator, ast.Call)
+                    and isinstance(decorator.func, ast.Name)
+                    and decorator.func.id == "dataclass"
+                ):
+                    for kw in decorator.keywords:
+                        assert not (
+                            kw.arg == "slots"
+                            and isinstance(kw.value, ast.Constant)
+                            and kw.value.value is True
+                        ), f"dataclass {node.name} must not use slots=True on Python 3.9"
+
+    calls = []
+    commands = []
+    code = boot.bootstrap(
+        [],
+        tmp_path,
+        exec_fn=_exec_calls(calls),
+        run=_ok_runner(commands),
+        current=(3, 9, 6),
+        probe=lambda _exe: None,
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert code == 3
+    assert report["reason"] == "python_too_old"
+    assert report["found"] == "3.9.6"
+    assert report["needs_consent"] is True
+    assert report["installed"] is False
+    assert report["card"] == boot.CARD
+    assert calls == []
+    assert commands == []
