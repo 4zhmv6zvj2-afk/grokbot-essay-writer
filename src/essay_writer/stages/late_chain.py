@@ -1695,21 +1695,35 @@ def finish_stage_reply(
         if missing_copy:
             _stop_missing_final_word(body)
         elif isinstance(final, dict) and final.get("reason") == "mac-not-mounted":
-            final.pop("sequence_written", None)
             final = dict(final)
+            final.pop("sequence_written", None)
+            final_delivery = final.pop("delivery", None)
             final["place"] = ""
             final["comments_place"] = ""
             final["delivery"] = "chat"
             body["place"] = ""
             body["final_word"] = final
+            if isinstance(final_delivery, dict):
+                body["delivery"] = dict(final_delivery)
         elif isinstance(final, dict):
+            from essay_writer.brief.assignment_handoff import chat_word_metadata
+
+            final = dict(final)
             final.pop("sequence_written", None)
+            final_delivery = final.pop("delivery", None)
+            delivery = (
+                dict(final_delivery)
+                if isinstance(final_delivery, dict)
+                else (dict(body["delivery"]) if isinstance(body.get("delivery"), dict) else None)
+            )
+            if isinstance(delivery, dict):
+                word_chat = delivery.get("word")
+                if isinstance(word_chat, dict) and "docx_base64" in word_chat:
+                    final["chat_docx"] = dict(word_chat)
+                    delivery["word"] = chat_word_metadata(word_chat)
+                body["delivery"] = delivery
             body["place"] = final["place"]
             body["final_word"] = final
-        kept = body.get("final_word")
-        delivery = kept.get("delivery") if isinstance(kept, dict) else None
-        if isinstance(delivery, dict):
-            body["delivery"] = delivery
     elif stage == "10" and not body.get("stored"):
         from essay_writer.word.review import final_review
 
