@@ -253,7 +253,7 @@ def test_harvard_normalizes_structured_and_natural_order_personal_authors_but_pr
         "title": "Sustainable cost management",
     }
     assert reference_line(natural) == (
-        "Reşat Karcıoğlu and Seyhan Öztürk (2022) Sustainable cost management."
+        "Karcıoğlu, R. and Öztürk, S. (2022) Sustainable cost management."
     )
     assert in_text([{"source_id": "s2"}], [natural]) == "(Karcıoğlu and Öztürk, 2022)"
 

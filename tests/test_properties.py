@@ -465,12 +465,13 @@ def test_a_harvard_line_keeps_the_documented_pieces() -> None:
         if not line or line[-1] not in ".!?":
             return False
         author = source["author"]
+        expected_author = "Lovelace, A." if author == "Ada Lovelace" else author
         year = source["year"]
         title = source["title"]
         container = source["container"]
-        if author and year and f"{author} ({year})" not in line:
+        if expected_author and year and f"{expected_author} ({year})" not in line:
             return False
-        if author and not year and not line.startswith(author):
+        if expected_author and not year and not line.startswith(expected_author):
             return False
         if container and title and f"'{title}'" not in line:
             return False
