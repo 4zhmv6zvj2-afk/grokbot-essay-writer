@@ -1821,14 +1821,19 @@ def _finalize_review_save_body(
     ready: dict[str, Any],
     body: dict[str, object],
 ) -> dict[str, object]:
+    from essay_writer.brief.assignment_handoff import chat_word_metadata
     from essay_writer.specialists.grok_bot import findings_delivery_next
 
     body["wrote"] = True
     body["stored"] = True
-    body["findings_file"] = findings_file
     chat_docx = findings_file.get("chat_docx")
     if isinstance(chat_docx, dict):
         body["delivery"] = {"findings": chat_docx}
+        compact_findings = dict(findings_file)
+        compact_findings["chat_docx"] = chat_word_metadata(chat_docx)
+        body["findings_file"] = compact_findings
+    else:
+        body["findings_file"] = findings_file
     body["digest"] = ready["digest"]
     body["status"] = complete_job(essay_id)
     filename = f"{module_code(essay_id)}-findings.docx"

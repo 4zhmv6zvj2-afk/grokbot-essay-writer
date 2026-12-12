@@ -1335,6 +1335,73 @@ def _further_page(slots: list[dict[str, Any]]) -> bool:
     return False
 
 
+def _compact_slot_hit(hit: dict[str, Any]) -> dict[str, Any]:
+    """Minimal citation identity for a per-question slot; full hit details live on card."""
+    compact: dict[str, Any] = {}
+    for field in ("title", "year", "doi"):
+        value = hit.get(field)
+        if isinstance(value, str) and value.strip():
+            compact[field] = value
+    authors = hit.get("authors")
+    if isinstance(authors, list) and authors:
+        compact["authors"] = list(authors)
+    return compact
+
+
+def _compact_slot_unpaywall(row: dict[str, Any]) -> dict[str, Any]:
+    """Minimal per-question Unpaywall pointer; full rows live on card['unpaywall']."""
+    compact: dict[str, Any] = {}
+    doi = row.get("doi")
+    if isinstance(doi, str) and doi.strip():
+        compact["doi"] = doi
+    if row.get("skipped"):
+        compact["skipped"] = row["skipped"]
+    if row.get("refused"):
+        compact["refused"] = row["refused"]
+    return compact
+
+
+def _compact_question_slot(slot: dict[str, Any]) -> dict[str, Any]:
+    """Strip duplicated hit/Unpaywall payloads from one per-question slot."""
+    raw_oa = slot.get("openalex")
+    oa_src: dict[str, Any] = raw_oa if isinstance(raw_oa, dict) else {}
+    oa: dict[str, Any] = {
+        "called": bool(oa_src.get("called")),
+        "hits": [_compact_slot_hit(hit) for hit in _slot_hits(oa_src)],
+    }
+    for field in ("skipped", "refused", "miss", "page_stop", "next_cursor"):
+        if field in oa_src:
+            oa[field] = oa_src[field]
+
+    raw_cs = slot.get("consensus")
+    cs_src: dict[str, Any] = raw_cs if isinstance(raw_cs, dict) else {}
+    cs: dict[str, Any] = {
+        "called": bool(cs_src.get("called")),
+        "tier": cs_src.get("tier"),
+        "hits": [_compact_slot_hit(hit) for hit in _slot_hits(cs_src)],
+    }
+    for field in ("skipped", "refused", "miss", "pagination", "next_page"):
+        if field in cs_src:
+            cs[field] = cs_src[field]
+
+    compact: dict[str, Any] = {
+        "question": slot["question"],
+        "role": slot["role"],
+        "openalex": oa,
+        "consensus": cs,
+        "unpaywall": [
+            _compact_slot_unpaywall(row)
+            for row in (slot.get("unpaywall") or [])
+            if isinstance(row, dict)
+        ],
+        "crossref": slot["crossref"],
+        "gaps": list(slot.get("gaps") or []),
+    }
+    if "unpaywall_skipped" in slot:
+        compact["unpaywall_skipped"] = slot["unpaywall_skipped"]
+    return compact
+
+
 def _build_floor_card(question: str, essay_id: str, reply: Any = None) -> dict[str, Any]:
     """Search each stored question, then further pages until the floor is met."""
     from essay_writer.research.min_sources import (
@@ -1506,7 +1573,7 @@ def _build_floor_card(question: str, essay_id: str, reply: Any = None) -> dict[s
         "query": question,
         "question": question,
         "searches": searches,
-        "questions": slots,
+        "questions": [_compact_question_slot(slot) for slot in slots],
         "gather": gather,
         "openalex": openalex_body,
         "consensus": consensus_body,
@@ -1562,7 +1629,31 @@ def _stored_dig_card(record: dict[str, Any]) -> dict[str, Any] | None:
     return card
 
 
+def _hit_without_abstract(hit: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in hit.items() if key != "abstract"}
+
+
+def _save_reply_card(card: dict[str, Any]) -> dict[str, Any]:
+    """Compact card view for save replies without repeating top-level payloads or saved abstracts."""
+    compact: dict[str, Any] = {
+        key: value
+        for key, value in card.items()
+        if key not in {"downloads", "abstract_files", "pdf_files"}
+    }
+    for bucket in ("openalex", "consensus"):
+        block = compact.get(bucket)
+        if isinstance(block, dict) and isinstance(block.get("hits"), list):
+            copied_block = dict(block)
+            copied_block["hits"] = [
+                _hit_without_abstract(hit) if isinstance(hit, dict) else hit
+                for hit in block["hits"]
+            ]
+            compact[bucket] = copied_block
+    return compact
+
+
 def _dig_reply(essay_id: str, query: str, step: str, card: dict[str, Any]) -> dict[str, Any]:
+    reply_card = _save_reply_card(card) if step == SAVE else card
     body = {
         "ok": True,
         "essay_id": essay_id,
@@ -1570,7 +1661,7 @@ def _dig_reply(essay_id: str, query: str, step: str, card: dict[str, Any]) -> di
         "step": step,
         "wrote": False,
         "stored": False,
-        "card": card,
+        "card": reply_card,
         "consensus": {
             "switch": card["consensus"]["switch"],
             "enabled": card["consensus"]["enabled"],
@@ -1713,7 +1804,11 @@ def essay_dig(
         candidates = rows_for_download(essay_id, candidates, candidates)
     if candidates:
         downloads = run_downloads(essay_id, candidates)
-        body["downloads"] = downloads
+        reply_downloads = dict(downloads)
+        if isinstance(downloads.get("links"), dict):
+            body["links"] = downloads["links"]
+            reply_downloads.pop("links", None)
+        body["downloads"] = reply_downloads
         if downloads.get("ok"):
             card["downloads"] = {
                 "papers": downloads.get("papers") or [],
@@ -1725,8 +1820,6 @@ def essay_dig(
                 "annotation_chat": downloads.get("annotation_chat"),
                 "papers_zip": downloads.get("papers_zip"),
             }
-        if isinstance(downloads.get("links"), dict):
-            body["links"] = downloads["links"]
         if isinstance(downloads.get("next"), str):
             body["next"] = downloads["next"]
     downloads_body = body.get("downloads")
