@@ -1396,6 +1396,7 @@ def _file_named(
                         "preview",
                         "A brief already exists on this module. Fresh preview required.",
                         step=SAVE,
+                        next="Ask me to show this step again, then save.",
                     )
                 replace_text(dest, brief_text, mkdir=True)
                 if classified.get("keep_original_upload"):
